@@ -1,17 +1,26 @@
 // Agent chat 主界面。
 //
-// 数据流：Rust 侧 AgentHarness（DeepSeek）产出 AgentEvent → bridge 转成
-// UiDelta 写进 mpsc → 这里用 `Bridge.nextEvents()` 拉取并渲染。
+// 布局对齐 pibot.space：
+//   桌面（宽 >= 760）：左侧 300px 侧边栏（搜索 + Bot 列表 + 底部设置），右侧聊天
+//   手机：单栏聊天，左上角按钮开侧边栏抽屉
 //
-// 渲染策略参考 nsh gallery 的 chat demo：
-// - 流式文本先攒在本地变量，每帧（requestAnimationFrame）刷一次信号，
-//   避免每个 token 都触发一次重渲染。
-// - 已完成的消息是普通数据，正在写的回复单独用 live 状态。
-// - TextView 的 markdown + streaming 负责 Markdown 与代码块渲染。
-import { batch, mount, Scroll, signal, Text, token, View } from "nsh";
+// 数据流：Rust 侧每个 Bot 一个 AgentHarness（DeepSeek）→ AgentEvent →
+// bridge channel → Bridge.nextEvents → 这里渲染。
+import {
+  batch,
+  mount,
+  Scroll,
+  signal,
+  Text,
+  token,
+  View,
+  type ViewStyle,
+  windowSize,
+} from "nsh";
 import { Input, TextView } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Bridge, type UiDelta } from "rpi-bot-native";
+import { Bots, Bridge, type BotProfile, type UiDelta } from "rpi-bot-native";
+import { BotAvatar, BotRow } from "./src/chat/avatar";
 import { Glyph } from "./src/chat/glyphs";
 import {
   AssistantHeader,
@@ -23,6 +32,7 @@ import {
   ToolCard,
   UserBubble,
 } from "./src/chat/parts";
+import { SettingsScreen } from "./src/chat/settings";
 
 type ToolState = "running" | "done" | "failed";
 
@@ -44,6 +54,9 @@ interface Message {
   error?: string;
 }
 
+/** 每个 Bot 的会话历史，切回来还在。 */
+type Histories = Record<string, Message[]>;
+
 const suggestions = [
   { glyph: "globe" as const, title: "查一下最新资料", note: "联网搜索并总结要点", prompt: "帮我查一下 Rust 1.88 有哪些新特性，用要点总结。" },
   { glyph: "terminal" as const, title: "写段代码", note: "生成并解释实现", prompt: "用 Rust 写一个带超时和重试的 HTTP 请求函数，并解释关键点。" },
@@ -51,36 +64,42 @@ const suggestions = [
   { glyph: "file" as const, title: "整理成文档", note: "结构化的书面输出", prompt: "把「如何做一次代码评审」整理成一份清单，分准备、评审、跟进三部分。" },
 ];
 
+const WIDE = 760;
+
 function App() {
   let seq = 0;
   const nextId = () => `m${seq++}`;
 
-  const messages = signal<Message[]>([]);
+  const botList = signal<BotProfile[]>(Bots.list());
+  const currentBot = signal(Bridge.currentBot());
+  const histories = signal<Histories>({});
   const draft = signal("");
   const modelName = signal(Bridge.modelLabel());
   const running = signal(false);
   const inputHeight = signal(20);
   const following = signal(true);
+  const query = signal("");
+  const drawer = signal(false);
+  const settings = signal(false);
 
-  // 正在写的回复。完成后冻结进 messages。
+  const wide = () => windowSize().width >= WIDE;
+  /** 宽屏时把消息和 composer 收进居中的阅读栏。 */
+  const column = (): ViewStyle =>
+    wide() ? { width: "100%", maxWidth: 820, alignSelf: "center" } : {};
+
+  // 正在写的回复。
   const liveId = signal<string | null>(null);
   const liveText = signal("");
   const liveThinking = signal("");
   const liveThinkingOpen = signal(false);
-  const liveThinkingStart = signal(0);
   const liveThinkingSeconds = signal<number | null>(null);
   const liveTools = signal<ToolItem[]>([]);
 
-  // 每帧合并一次 token，避免逐 token 重渲染。
   let pendingText = "";
   let pendingThinking = "";
-  let frameQueued = false;
   let thinkStartedAt = 0;
 
-  // 把攒下的 token 写进信号。同步执行，不依赖 requestAnimationFrame：
-  // headless 测试里 rAF 不一定触发，而流式渲染的正确性不该依赖帧调度。
   const flush = () => {
-    frameQueued = false;
     if (pendingThinking) {
       const t = pendingThinking;
       pendingThinking = "";
@@ -92,15 +111,20 @@ function App() {
       liveText.set(liveText() + t);
     }
   };
-  const queueFlush = () => {
-    flush();
+
+  /** 当前 Bot 的消息列表。 */
+  const messages = (): Message[] => histories()[currentBot()] ?? [];
+
+  const setMessages = (list: Message[]) => {
+    histories.set({ ...histories(), [currentBot()]: list });
   };
+
+  const botOf = (id: string): BotProfile | undefined => botList().find((b) => b.id === id);
 
   /** 把 live 状态冻结成一条已完成的消息。 */
   const freeze = (status: Message["status"], error?: string) => {
     const id = liveId();
     if (!id) return;
-    // 直接把攒下的 token 和已落地的合并，不依赖 flush 的时序。
     const text = liveText() + pendingText;
     const thinking = liveThinking() + pendingThinking;
     pendingText = "";
@@ -123,11 +147,9 @@ function App() {
       error,
     };
 
-    // 先把消息落进 messages，再清 live 状态：反过来的话 rows() 会有一瞬
-    // 读到「live 已清空、messages 还没加」的空窗。
     const list = messages();
     const exists = list.some((m) => m.id === id);
-    messages.set(exists ? list.map((m) => (m.id === id ? final : m)) : [...list, final]);
+    setMessages(exists ? list.map((m) => (m.id === id ? final : m)) : [...list, final]);
     liveId.set(null);
     liveText.set("");
     liveThinking.set("");
@@ -136,16 +158,15 @@ function App() {
     running.set(false);
   };
 
-  /** 把一批增量并进 live 状态。 */
-  const apply = (batchDeltas: UiDelta[]) => {
-    for (const d of batchDeltas) {
+  const apply = (deltas: UiDelta[]) => {
+    for (const d of deltas) {
       if (d.kind === "text") {
         pendingText += d.text;
-        queueFlush();
+        flush();
       } else if (d.kind === "thinking") {
         if (thinkStartedAt === 0) thinkStartedAt = Date.now();
         pendingThinking += d.text;
-        queueFlush();
+        flush();
       } else if (d.kind === "toolStart") {
         liveTools.set([
           ...liveTools(),
@@ -159,24 +180,19 @@ function App() {
         );
       } else if (d.kind === "error") {
         freeze("error", d.text);
-      } else if (d.kind === "lagged") {
-        // 事件积压：不打断，只在状态里提示。
-        console.warn(`dropped ${d.text} events`);
       } else if (d.kind === "turnDone") {
         freeze("done");
       }
     }
   };
 
-  // 拉取循环。nextEvents 在无数据时挂起，不会空转。
   let pumping = false;
   const pump = async () => {
     if (pumping) return;
     pumping = true;
     for (;;) {
       try {
-        const batchDeltas = await Bridge.nextEvents();
-        apply(batchDeltas);
+        apply(await Bridge.nextEvents());
       } catch (e) {
         pumping = false;
         if (liveId()) freeze("error", String(e));
@@ -192,18 +208,19 @@ function App() {
     const userId = nextId();
     const assistantId = nextId();
 
-    batch(() => {
-      messages.set([...messages(), { id: userId, role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], status: "done" }]);
-      draft.set("");
-      running.set(true);
-      liveId.set(assistantId);
-      liveText.set("");
-      liveThinking.set("");
-      liveThinkingOpen.set(false);
-      liveTools.set([]);
-      liveThinkingSeconds.set(null);
-      following.set(true);
-    });
+    setMessages([
+      ...messages(),
+      { id: userId, role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], status: "done" },
+    ]);
+    draft.set("");
+    running.set(true);
+    liveId.set(assistantId);
+    liveText.set("");
+    liveThinking.set("");
+    liveThinkingOpen.set(false);
+    liveTools.set([]);
+    liveThinkingSeconds.set(null);
+    following.set(true);
     thinkStartedAt = 0;
     pendingText = "";
     pendingThinking = "";
@@ -222,15 +239,15 @@ function App() {
     const body = draft().trim();
     if (!body) return;
     draft.set("");
-    messages.update((l) => [
-      ...l,
+    setMessages([
+      ...messages(),
       { id: nextId(), role: "user", text: `（插话）${body}`, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], status: "done" },
     ]);
     try {
       await Bridge.steer(body);
     } catch (e) {
-      messages.update((l) => [
-        ...l,
+      setMessages([
+        ...messages(),
         { id: nextId(), role: "assistant", text: "", thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], status: "error", error: String(e) },
       ]);
     }
@@ -240,54 +257,74 @@ function App() {
     try {
       await Bridge.abort();
     } catch {
-      // abort 在 run 已结束时返回 NoActiveRun，不算错误。
+      // run 已结束时 abort 返回 NoActiveRun，不算错误。
     }
     if (liveId()) freeze("stopped");
     running.set(false);
   };
 
+  const switchBot = (id: string) => {
+    if (running()) return;
+    Bridge.selectBot(id);
+    currentBot.set(id);
+    drawer.set(false);
+    following.set(true);
+  };
+
+  const newChat = () => {
+    if (running()) return;
+    setMessages([]);
+    drawer.set(false);
+  };
+
   const canSend = () => draft().trim().length > 0 && !running();
 
-  // 消息列表：已完成的 + 正在写的
-  const rows = () => {
+  const rows = (): Message[] => {
     const list = messages();
     const id = liveId();
     if (!id) return list;
-    const live: Message = {
-      id,
-      role: "assistant",
-      text: liveText(),
-      thinking: liveThinking(),
-      thinkingOpen: liveThinkingOpen(),
-      thinkingSeconds: liveThinkingSeconds(),
-      tools: liveTools(),
-      status: "streaming",
-    };
-    return [...list, live];
+    return [
+      ...list,
+      {
+        id,
+        role: "assistant",
+        text: liveText(),
+        thinking: liveThinking(),
+        thinkingOpen: liveThinkingOpen(),
+        thinkingSeconds: liveThinkingSeconds(),
+        tools: liveTools(),
+        status: "streaming",
+      },
+    ];
   };
 
-  const streaming = () => liveId() !== null;
-  const empty = () => rows().length === 0;
+  const filteredBots = () => {
+    const q = query().trim().toLowerCase();
+    if (!q) return botList();
+    return botList().filter(
+      (b) => b.name.toLowerCase().includes(q) || b.subtitle.toLowerCase().includes(q),
+    );
+  };
 
   const renderMessage = (m: () => Message) => {
     if (m().role === "user") return <UserBubble text={m().text} />;
 
     const live = m().status === "streaming";
-    const hasThinking = m().thinking.length > 0;
+    const bot = botOf(currentBot());
 
     return (
       <View style={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 4, gap: 10 }}>
-        <AssistantHeader model={modelName()} streaming={live} />
+        <AssistantHeader model={bot?.name ?? modelName()} streaming={live} color={bot?.color ?? 0} />
 
-        {hasThinking ? (
+        {m().thinking.length > 0 ? (
           <ThinkingBlock
             text={m().thinking}
             open={m().thinkingOpen}
             seconds={m().thinkingSeconds}
             onToggle={() => {
               if (live) return;
-              messages.update((list) =>
-                list.map((x) =>
+              setMessages(
+                messages().map((x) =>
                   x.id === m().id ? { ...x, thinkingOpen: !x.thinkingOpen } : x,
                 ),
               );
@@ -327,7 +364,7 @@ function App() {
         ) : null}
 
         {m().status === "error" ? (
-          <ErrorRow message={m().error ?? "出错了"} onRetry={() => void send(m().text || "重试")} />
+          <ErrorRow message={m().error ?? "出错了"} onRetry={() => void send("重试")} />
         ) : null}
 
         {m().status === "stopped" ? (
@@ -340,28 +377,15 @@ function App() {
     );
   };
 
-  const emptyState = (
-    <View style={{ flex: 1, justifyContent: "center", paddingHorizontal: 20, paddingVertical: 24, gap: 20 }}>
+  const emptyState = () => (
+    <View style={{ ...column(), flex: 1, justifyContent: "center", paddingHorizontal: 20, paddingVertical: 24, gap: 20 }}>
       <View style={{ alignItems: "center", gap: 10 }}>
-        <View
-          style={{
-            width: 52,
-            height: 52,
-            borderRadius: 16,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: token("muted"),
-            borderWidth: 1,
-            borderColor: token("border"),
-          }}
-        >
-          <Glyph name="brain" size={26} tint={token("primary")} />
-        </View>
+        <BotAvatar color={botOf(currentBot())?.color ?? 0} size={56} />
         <Text style={{ fontSize: 21, fontWeight: "600", color: token("foreground") }}>
-          有什么可以帮你？
+          {botOf(currentBot())?.name ?? "有什么可以帮你？"}
         </Text>
         <Text style={{ fontSize: 14, lineHeight: 20, color: token("muted-foreground"), textAlign: "center" }}>
-          本地运行的 rpi agent，模型 {modelName()}
+          {botOf(currentBot())?.subtitle ?? "本地运行的 rpi agent"}
         </Text>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
@@ -381,25 +405,167 @@ function App() {
     </View>
   );
 
-  return (
+  /** 侧边栏内容，桌面固定、手机抽屉复用。 */
+  const sidebar = () => (
+    <View
+      style={{
+        width: wide() ? 300 : "86%",
+        height: "100%",
+        backgroundColor: token("background"),
+        borderRightWidth: wide() ? 1 : 0,
+        borderRightColor: token("border"),
+        paddingTop: "env(safe-area-inset-top)",
+        paddingBottom: "env(safe-area-inset-bottom)",
+      }}
+    >
+      {/* 顶部：标题 + 新建 */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          paddingHorizontal: 14,
+          paddingTop: 10,
+          paddingBottom: 8,
+        }}
+      >
+        <Text style={{ flex: 1, fontSize: 17, fontWeight: "700", color: token("foreground") }}>
+          rpi-bot
+        </Text>
+        <View
+          onPress={newChat}
+          role="button"
+          accessibilityLabel="新对话"
+          style={{ width: 30, height: 30, alignItems: "center", justifyContent: "center" }}
+        >
+          <Glyph name="plus" size={18} tint={token("foreground")} />
+        </View>
+      </View>
+
+      {/* 搜索 */}
+      <View style={{ paddingHorizontal: 12, paddingBottom: 8 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 7,
+            height: 34,
+            paddingHorizontal: 10,
+            borderRadius: 10,
+            backgroundColor: token("muted"),
+          }}
+        >
+          <Glyph name="globe" size={13} tint={token("muted-foreground")} />
+          <Input
+            value={query()}
+            onChange={({ value }) => query.set(value)}
+            placeholder="搜索"
+            style={{
+              flex: 1,
+              fontSize: 13.5,
+              color: token("foreground"),
+              placeholderColor: token("muted-foreground"),
+            }}
+          />
+        </View>
+      </View>
+
+      {/* Bot 列表 */}
+      <Scroll style={{ flex: 1 }} contentClass="px-2 pb-2">
+        <Each of={filteredBots()} key={(b) => b.id}>
+          {(item) => {
+            const b = item();
+            return (
+              <BotRow
+                name={b.name}
+                subtitle={b.subtitle}
+                color={b.color}
+                selected={b.id === currentBot()}
+                onPress={() => switchBot(b.id)}
+              />
+            );
+          }}
+        </Each>
+      </Scroll>
+
+      {/* 底部设置 */}
+      <View style={{ padding: 10, borderTopWidth: 1, borderTopColor: token("border") }}>
+        <View
+          onPress={() => {
+            settings.set(true);
+            drawer.set(false);
+          }}
+          role="button"
+          accessibilityLabel="设置"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+            paddingHorizontal: 10,
+            paddingVertical: 9,
+            borderRadius: 12,
+            backgroundColor: token("muted"),
+          }}
+        >
+          <View
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 9,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: token("primary"),
+            }}
+          >
+            <Glyph name="brain" size={15} tint={token("primary-foreground")} />
+          </View>
+          <View style={{ flex: 1, gap: 1 }}>
+            <Text style={{ fontSize: 13.5, fontWeight: "600", color: token("foreground") }}>
+              设置
+            </Text>
+            <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+              模型 · Bot · 关于
+            </Text>
+          </View>
+          <View style={{ transform: "rotate(-90deg)" }}>
+            <Glyph name="caret-down" size={13} tint={token("muted-foreground")} />
+          </View>
+        </View>
+      </View>
+    </View>
+  );
+
+  /** 聊天区。 */
+  const chat = () => (
     <View style={{ flex: 1, backgroundColor: token("background") }}>
       {/* 顶栏 */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: 16,
+          gap: 10,
+          paddingHorizontal: 14,
           paddingTop: "env(safe-area-inset-top)",
           paddingBottom: 10,
           borderBottomWidth: 1,
           borderBottomColor: token("border"),
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Glyph name="brain" size={17} tint={token("primary")} />
-          <Text style={{ fontSize: 16, fontWeight: "600", color: token("foreground") }}>
-            rpi-bot
+        <If when={!wide()}>
+          <View
+            onPress={() => drawer.set(true)}
+            role="button"
+            accessibilityLabel="打开 Bot 列表"
+            style={{ width: 30, height: 30, alignItems: "center", justifyContent: "center" }}
+          >
+            <BotAvatar color={botOf(currentBot())?.color ?? 0} size={26} />
+          </View>
+        </If>
+        <View style={{ flex: 1, gap: 1 }}>
+          <Text style={{ fontSize: 15.5, fontWeight: "600", color: token("foreground") }}>
+            {botOf(currentBot())?.name ?? "rpi-bot"}
+          </Text>
+          <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+            {botOf(currentBot())?.subtitle ?? modelName()}
           </Text>
         </View>
         <View
@@ -413,24 +579,25 @@ function App() {
             backgroundColor: token("muted"),
           }}
         >
-          {streaming() ? <Spinner size={11} /> : null}
+          {running() ? <Spinner size={11} /> : null}
           <Text style={{ fontSize: 11, fontWeight: "500", color: token("muted-foreground") }}>
-            {streaming() ? "生成中" : modelName()}
+            {running() ? "生成中" : modelName()}
           </Text>
         </View>
       </View>
 
       {/* 消息区 */}
       <View style={{ flex: 1, paddingBottom: "env(keyboard-inset-height)" }}>
-        <If when={!empty()} else={emptyState}>
-          <Scroll style={{ flex: 1 }} contentClass="pb-4">
-            <Each of={rows()} key={(m) => m.id}>
-              {(item) => renderMessage(item)}
-            </Each>
+        <If when={rows().length > 0} else={emptyState()}>
+          <Scroll style={{ flex: 1 }} contentClass="pt-2 pb-4">
+            <View style={column()}>
+              <Each of={rows()} key={(m) => m.id}>
+                {(item) => renderMessage(item)}
+              </Each>
+            </View>
           </Scroll>
         </If>
 
-        {/* 回到底部 */}
         <If when={!following()}>
           <View style={{ position: "absolute", right: 16, bottom: 12 }}>
             <View
@@ -454,12 +621,12 @@ function App() {
         </If>
       </View>
 
-      {/* 输入区 */}
+      {/* composer */}
       <View
         style={{
           paddingHorizontal: 14,
           paddingTop: 8,
-          paddingBottom: 8 + 0,
+          paddingBottom: 8,
           gap: 8,
           borderTopWidth: 1,
           borderTopColor: token("border"),
@@ -468,6 +635,7 @@ function App() {
       >
         <View
           style={{
+            ...column(),
             borderRadius: 22,
             borderCurve: "continuous",
             backgroundColor: token("card"),
@@ -482,7 +650,7 @@ function App() {
             onChange={({ value }) => draft.set(value)}
             multiline
             submitBehavior="newline"
-            placeholder={running() ? "运行中，可插话…" : "说点什么"}
+            placeholder={running() ? "运行中，可插话…" : `给 ${botOf(currentBot())?.name ?? "Bot"} 发消息`}
             onContentSizeChange={({ size }) => inputHeight.set(Math.min(100, Math.max(20, size.height)))}
             style={{
               placeholderColor: token("muted-foreground"),
@@ -560,6 +728,38 @@ function App() {
           </View>
         </View>
       </View>
+    </View>
+  );
+
+  return (
+    <View style={{ flex: 1, flexDirection: "row", backgroundColor: token("background") }}>
+      <If when={settings()}>
+        <SettingsScreen
+          onClose={() => {
+            settings.set(false);
+            botList.set(Bots.list());
+            currentBot.set(Bridge.currentBot());
+          }}
+        />
+      </If>
+      <If when={!settings()}>
+        <If when={wide()}>{sidebar()}</If>
+        {chat()}
+        <If when={!wide() && drawer()}>
+          <View
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              backgroundColor: "rgba(0,0,0,0.35)",
+            }}
+            onPress={() => drawer.set(false)}
+          />
+          <View style={{ position: "absolute", top: 0, left: 0, bottom: 0 }}>{sidebar()}</View>
+        </If>
+      </If>
     </View>
   );
 }

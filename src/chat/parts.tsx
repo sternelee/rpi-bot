@@ -1,5 +1,6 @@
 // 聊天界面的可复用部件：气泡、工具卡、思考块、错误行。
 import { Text, token, View } from "nsh";
+import { BotAvatar } from "./avatar";
 import { Glyph, type GlyphName } from "./glyphs";
 
 /** 一个转圈的加载环（用内置 spin keyframes）。 */
@@ -63,24 +64,11 @@ export function UserBubble(props: { text: string }) {
   );
 }
 
-/** 助手消息的头部：头像 + 模型名。 */
-export function AssistantHeader(props: { model: string; streaming?: boolean }) {
+/** 助手消息的头部：Bot 头像 + 名字。 */
+export function AssistantHeader(props: { model: string; streaming?: boolean; color?: number }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, height: 26 }}>
-      <View
-        style={{
-          width: 24,
-          height: 24,
-          borderRadius: 7,
-          alignItems: "center",
-          justifyContent: "center",
-          backgroundColor: token("muted"),
-          borderWidth: 1,
-          borderColor: token("border"),
-        }}
-      >
-        <Glyph name="brain" size={13} tint={token("primary")} />
-      </View>
+      <BotAvatar color={props.color ?? 0} size={24} />
       <Text style={{ flex: 1, fontSize: 13, fontWeight: "600", color: token("muted-foreground") }}>
         {props.model}
       </Text>

@@ -1,15 +1,18 @@
-//! Agent 运行时的生命周期：专用 Tokio runtime、长驻 `AgentHarness`、会话创建。
+//! Agent 运行时的生命周期：专用 Tokio runtime、按 Bot 长驻的 `AgentHarness`。
 //!
-//! `AgentHarness` 是 `Send + Sync`（已实测），可以放在 `OnceLock` 里跨线程共享。
-//! 但它的 `prompt_text` 必须在 Tokio runtime 上下文里 await，而 nsh 的 `async fn`
-//! 跑在 nsh core 自己的 runtime 上。两个 runtime 不能混用一个 `Handle`，所以这里
-//! 起一个专用 runtime，所有 harness 操作通过 `handle.block_on` / `spawn` 投递过去。
+//! `AgentHarness` 是 `Send + Sync`（已实测），可以跨线程共享。但它的
+//! `prompt_text` 必须在 Tokio runtime 上下文里 await，而 nsh 的 `async fn` 跑在
+//! nsh core 自己的 runtime 上。两个 runtime 不能混用一个 `Handle`，所以这里起
+//! 一个专用 runtime，所有 harness 操作投递过去。
+//!
+//! 每个 Bot 一个 harness：切换 Bot 就是切换 harness，会话、系统提示词各自独立。
 //!
 //! Provider：DeepSeek（OpenAI-compatible）。凭据从 `~/.rpi/agent/models.json` 读，
 //! 与 `rpi` CLI 共用同一份配置，不在这里硬编码 key。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rpi_agent::events::BroadcastEmitter;
 use rpi_agent::message::AgentMessage;
@@ -25,13 +28,16 @@ use rpi_harness::types::AgentHarnessOptions;
 use rpi_tools::{FileSystem, OsExecutionEnv};
 use tokio::runtime::Runtime;
 
+use crate::bots;
 use crate::bridge;
 
-/// 运行时的全部可变状态。`harness` 在第一次 `send` 时惰性创建。
+/// 运行时的全部可变状态。
 struct Inner {
     runtime: Runtime,
-    harness: OnceLock<Arc<AgentHarness>>,
-    session_id: String,
+    /// 每个 Bot 一个 harness，按 bot id 索引。
+    harnesses: Mutex<HashMap<String, Arc<AgentHarness>>>,
+    /// 当前选中的 Bot。
+    current: Mutex<String>,
     emitter: Arc<BroadcastEmitter>,
 }
 
@@ -47,11 +53,15 @@ fn inner() -> &'static Inner {
             .expect("failed to build the agent runtime");
 
         let (emitter, _rx) = BroadcastEmitter::new(1024);
+        let first = bots::load_all()
+            .first()
+            .map(|b| b.id.clone())
+            .unwrap_or_else(|| "assistant".into());
 
         Inner {
             runtime,
-            harness: OnceLock::new(),
-            session_id: "main".to_string(),
+            harnesses: Mutex::new(HashMap::new()),
+            current: Mutex::new(first),
             emitter: Arc::new(emitter),
         }
     })
@@ -68,7 +78,6 @@ fn models_json_path() -> PathBuf {
     PathBuf::from(home).join(".rpi/agent/models.json")
 }
 
-/// 从 `models.json` 读 DeepSeek 的 baseUrl / apiKey / 模型 id。
 struct DeepSeekConfig {
     base_url: String,
     api_key: String,
@@ -78,10 +87,10 @@ struct DeepSeekConfig {
 
 fn read_deepseek_config() -> Result<DeepSeekConfig, String> {
     let path = models_json_path();
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("读不到 {}：{e}", path.display()))?;
-    let doc: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("{} 不是合法 JSON：{e}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(&path).map_err(|e| format!("读不到 {}：{e}", path.display()))?;
+    let doc: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("{} 不是合法 JSON：{e}", path.display()))?;
 
     let provider = doc
         .get("providers")
@@ -102,18 +111,18 @@ fn read_deepseek_config() -> Result<DeepSeekConfig, String> {
         .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok())
         .ok_or_else(|| "models.json 里没有 apiKey，环境变量 DEEPSEEK_API_KEY 也没设".to_string())?;
 
-    let first_model = provider
+    let first = provider
         .get("models")
         .and_then(|m| m.as_array())
         .and_then(|a| a.first());
 
-    let model_id = first_model
+    let model_id = first
         .and_then(|m| m.get("id"))
         .and_then(|v| v.as_str())
         .unwrap_or("deepseek-chat")
         .to_string();
 
-    let model_name = first_model
+    let model_name = first
         .and_then(|m| m.get("name"))
         .and_then(|v| v.as_str())
         .unwrap_or(&model_id)
@@ -122,20 +131,17 @@ fn read_deepseek_config() -> Result<DeepSeekConfig, String> {
     Ok(DeepSeekConfig { base_url, api_key, model_id, model_name })
 }
 
-/// 惰性创建 harness。第一次调用时建会话、装 DeepSeek provider、起 harness。
-fn harness() -> Result<Arc<AgentHarness>, String> {
-    let inner = inner();
-
-    if let Some(h) = inner.harness.get() {
-        return Ok(h.clone());
-    }
-
+/// 为一个 Bot 建 harness。会话目录按 bot id 分开，切回来能接着聊。
+fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
     let cfg = read_deepseek_config()?;
+    let inner = inner();
     let handle = inner.runtime.handle().clone();
     let emitter = inner.emitter.clone();
+    let bot_id = bot.id.clone();
+    let system_prompt = bot.system_prompt.clone();
 
-    let built = handle.block_on(async move {
-        let root = sessions_root();
+    handle.block_on(async move {
+        let root = sessions_root().join(&bot_id);
         std::fs::create_dir_all(&root).map_err(|e| format!("创建会话目录失败：{e}"))?;
 
         let fs: Arc<dyn FileSystem> = Arc::new(OsExecutionEnv::with_cwd(root.clone()));
@@ -152,7 +158,6 @@ fn harness() -> Result<Arc<AgentHarness>, String> {
             root.to_string_lossy().into_owned(),
         );
 
-        // 新建会话必须走 create_typed；prepare_restore 要求文件已存在。
         let storage = Arc::new(
             repo.create_typed(&JsonlSessionCreateOptions {
                 id: None,
@@ -165,7 +170,6 @@ fn harness() -> Result<Arc<AgentHarness>, String> {
         );
         let session = Session::new(storage, None);
 
-        // DeepSeek 走 OpenAI-compatible 协议，thinkingFormat 用 deepseek。
         let mut model = Model::new(
             cfg.model_id.clone(),
             cfg.model_name.clone(),
@@ -197,6 +201,11 @@ fn harness() -> Result<Arc<AgentHarness>, String> {
             model,
             models: vec![Arc::new(provider) as Arc<dyn Provider>],
             tools: Vec::new(),
+            system_prompt: if system_prompt.trim().is_empty() {
+                None
+            } else {
+                Some(system_prompt)
+            },
             session,
             agent_emitter: Some(emitter),
             ..Default::default()
@@ -205,19 +214,50 @@ fn harness() -> Result<Arc<AgentHarness>, String> {
         .map_err(|e| format!("启动 harness 失败：{e}"))?;
 
         Ok::<_, String>(Arc::new(harness))
-    })?;
+    })
+}
 
-    let _ = inner.harness.set(built.clone());
+/// 取当前 Bot 的 harness，没有就建。
+fn harness_for_current() -> Result<Arc<AgentHarness>, String> {
+    let inner = inner();
+    let bot_id = inner.current.lock().unwrap().clone();
+
+    if let Some(h) = inner.harnesses.lock().unwrap().get(&bot_id) {
+        return Ok(h.clone());
+    }
+
+    let bot = bots::find(&bot_id)
+        .or_else(|| bots::load_all().into_iter().next())
+        .ok_or_else(|| "没有任何 Bot".to_string())?;
+    let built = build_harness(&bot)?;
+    inner
+        .harnesses
+        .lock()
+        .unwrap()
+        .insert(bot.id.clone(), built.clone());
     Ok(built)
+}
+
+/// 切换当前 Bot。返回切换后的 bot id。
+pub fn select_bot(id: String) -> Result<String, String> {
+    if bots::find(&id).is_none() {
+        return Err(format!("没有这个 Bot：{id}"));
+    }
+    *inner().current.lock().unwrap() = id.clone();
+    Ok(id)
+}
+
+/// 当前 Bot id。
+pub fn current_bot() -> String {
+    inner().current.lock().unwrap().clone()
 }
 
 /// 发一条用户消息，跑一轮。返回 run id。
 pub async fn send_prompt(text: String) -> Result<String, String> {
-    let harness = harness()?;
+    let harness = harness_for_current()?;
     let inner = inner();
-    let session_id = inner.session_id.clone();
+    let session_id = current_bot();
 
-    // 每轮一个新订阅，pump 在 AgentEnd 时自行结束。
     let rx = inner.emitter.subscribe();
     inner.runtime.handle().spawn(async move {
         bridge::spawn_pump(rx, session_id);
@@ -231,9 +271,9 @@ pub async fn send_prompt(text: String) -> Result<String, String> {
     Ok(result.run_id)
 }
 
-/// 运行中插话。`steer` 是 `AgentLane` 的独立方法，直接收 `AgentMessage`。
+/// 运行中插话。
 pub async fn steer(text: String) -> Result<String, String> {
-    let harness = harness()?;
+    let harness = harness_for_current()?;
     let message = AgentMessage::User(UserMessage::new(UserContent::Text(text), now_ms()));
     let queued = harness
         .steer(message)
@@ -244,17 +284,17 @@ pub async fn steer(text: String) -> Result<String, String> {
 
 /// 中断当前 run。
 pub async fn abort() -> Result<String, String> {
-    let harness = harness()?;
+    let harness = harness_for_current()?;
     let result = harness.abort().await.map_err(|e| format!("中断失败：{e}"))?;
     Ok(result.run_id)
 }
 
-/// 当前会话 id。
+/// 当前会话 id（等于 bot id）。
 pub fn session_id() -> String {
-    inner().session_id.clone()
+    current_bot()
 }
 
-/// 当前用的模型名，给 UI 显示。
+/// 当前模型名，给 UI 显示。
 pub fn model_label() -> String {
     match read_deepseek_config() {
         Ok(c) => c.model_name,

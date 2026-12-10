@@ -1,0 +1,382 @@
+// 设置页：模型、Bot 管理、关于。对齐 pibot.space 的分区式设置。
+import { Scroll, signal, Text, token, View } from "nsh";
+import { Input } from "nsh/base";
+import { Bots, Bridge, type BotProfile } from "rpi-bot-native";
+import { BotAvatar } from "./avatar";
+import { Glyph } from "./glyphs";
+
+/** 一行设置项：标题 + 说明 + 右侧值。 */
+function Row(props: { title: string; note?: string; value?: string; onPress?: () => void }) {
+  return (
+    <View
+      onPress={props.onPress}
+      role={props.onPress ? "button" : undefined}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 12,
+        paddingHorizontal: 14,
+        paddingVertical: 13,
+        minHeight: 52,
+      }}
+    >
+      <View style={{ flex: 1, gap: 2 }}>
+        <Text style={{ fontSize: 14.5, color: token("foreground") }}>{props.title}</Text>
+        {props.note ? (
+          <Text style={{ fontSize: 12.5, lineHeight: 17, color: token("muted-foreground") }}>
+            {props.note}
+          </Text>
+        ) : null}
+      </View>
+      {props.value ? (
+        <Text style={{ fontSize: 13.5, color: token("muted-foreground") }}>{props.value}</Text>
+      ) : null}
+      {props.onPress ? <Glyph name="caret-down" size={13} tint={token("muted-foreground")} /> : null}
+    </View>
+  );
+}
+
+/** 一组设置项，白卡片包起来。 */
+function Group(props: { title: string; children: any }) {
+  return (
+    <View style={{ gap: 8 }}>
+      <Text
+        style={{
+          fontSize: 12,
+          fontWeight: "600",
+          color: token("muted-foreground"),
+          paddingHorizontal: 4,
+        }}
+      >
+        {props.title}
+      </Text>
+      <View
+        style={{
+          borderRadius: 14,
+          borderCurve: "continuous",
+          backgroundColor: token("card"),
+          borderWidth: 1,
+          borderColor: token("border"),
+          overflow: "hidden",
+        }}
+      >
+        {props.children}
+      </View>
+    </View>
+  );
+}
+
+function Divider() {
+  return <View style={{ height: 1, backgroundColor: token("border"), marginLeft: 14 }} />;
+}
+
+/** 设置页。 */
+export function SettingsScreen(props: { onClose: () => void }) {
+  const bots = signal<BotProfile[]>(Bots.list());
+  const current = signal(Bridge.currentBot());
+  const editing = signal<BotProfile | null>(null);
+  const draftName = signal("");
+  const draftSubtitle = signal("");
+  const draftPrompt = signal("");
+  const error = signal("");
+
+  const modelName = Bridge.modelLabel();
+
+  const beginEdit = (b: BotProfile) => {
+    editing.set(b);
+    draftName.set(b.name);
+    draftSubtitle.set(b.subtitle);
+    draftPrompt.set(b.systemPrompt);
+    error.set("");
+  };
+
+  const save = () => {
+    const b = editing();
+    if (!b) return;
+    try {
+      Bots.update(b.id, draftName(), draftSubtitle(), draftPrompt());
+      bots.set(Bots.list());
+      editing.set(null);
+    } catch (e) {
+      error.set(String(e));
+    }
+  };
+
+  const remove = (b: BotProfile) => {
+    try {
+      Bots.remove(b.id);
+      const next = Bots.list();
+      bots.set(next);
+      if (current() === b.id && next.length > 0) {
+        Bridge.selectBot(next[0].id);
+        current.set(next[0].id);
+      }
+      editing.set(null);
+    } catch (e) {
+      error.set(String(e));
+    }
+  };
+
+  const addBot = () => {
+    try {
+      const b = Bots.create("新 Bot", "说说它能做什么", "");
+      bots.set(Bots.list());
+      beginEdit(b);
+    } catch (e) {
+      error.set(String(e));
+    }
+  };
+
+  return (
+    <View style={{ flex: 1, backgroundColor: token("background") }}>
+      {/* 顶栏 */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          paddingHorizontal: 14,
+          paddingTop: "env(safe-area-inset-top)",
+          paddingBottom: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: token("border"),
+        }}
+      >
+        <View
+          onPress={props.onClose}
+          role="button"
+          accessibilityLabel="返回"
+          style={{
+            width: 32,
+            height: 32,
+            borderRadius: 16,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <View style={{ transform: "rotate(90deg)" }}>
+            <Glyph name="caret-down" size={18} tint={token("foreground")} />
+          </View>
+        </View>
+        <Text style={{ fontSize: 17, fontWeight: "600", color: token("foreground") }}>设置</Text>
+      </View>
+
+      <Scroll style={{ flex: 1 }} contentClass="p-4 gap-5">
+        {/* 模型 */}
+        <Group title="模型">
+          <Row title="当前模型" note="来自 ~/.rpi/agent/models.json" value={modelName} />
+          <Divider />
+          <Row title="服务商" value="DeepSeek" />
+        </Group>
+
+        {/* Bot 管理 */}
+        <Group title="Bot">
+          <Each of={bots()} key={(b) => b.id}>
+            {(item) => {
+              const b = item();
+              return (
+                <View>
+                  <View
+                    onPress={() => beginEdit(b)}
+                    role="button"
+                    accessibilityLabel={b.name}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 11,
+                      paddingHorizontal: 14,
+                      paddingVertical: 11,
+                    }}
+                  >
+                    <BotAvatar color={b.color} size={34} />
+                    <View style={{ flex: 1, gap: 1 }}>
+                      <Text style={{ fontSize: 14.5, fontWeight: "500", color: token("foreground") }}>
+                        {b.name}
+                      </Text>
+                      <Text
+                        style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 1 }}
+                      >
+                        {b.subtitle}
+                      </Text>
+                    </View>
+                    <Glyph name="caret-down" size={13} tint={token("muted-foreground")} />
+                  </View>
+                  <Divider />
+                </View>
+              );
+            }}
+          </Each>
+          <View
+            onPress={addBot}
+            role="button"
+            accessibilityLabel="新建 Bot"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              paddingHorizontal: 14,
+              paddingVertical: 13,
+            }}
+          >
+            <Glyph name="plus" size={15} tint={token("primary")} />
+            <Text style={{ fontSize: 14.5, color: token("primary") }}>新建 Bot</Text>
+          </View>
+        </Group>
+
+        {/* 关于 */}
+        <Group title="关于">
+          <Row title="rpi-bot" note="本地运行的 Agent，基于 rpi + nsh" value="1.0.0" />
+          <Divider />
+          <Row title="会话存储" note="~/Library/Caches 下的临时目录" />
+        </Group>
+
+        {error().length > 0 ? (
+          <Text style={{ fontSize: 13, color: token("destructive"), paddingHorizontal: 4 }}>
+            {error()}
+          </Text>
+        ) : null}
+      </Scroll>
+
+      {/* 编辑弹层 */}
+      <If when={editing() !== null}>
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.35)",
+          }}
+          onPress={() => editing.set(null)}
+        />
+        <View
+          style={{
+            position: "absolute",
+            left: 12,
+            right: 12,
+            bottom: 12,
+            borderRadius: 18,
+            borderCurve: "continuous",
+            backgroundColor: token("card"),
+            borderWidth: 1,
+            borderColor: token("border"),
+            padding: 16,
+            gap: 12,
+          }}
+        >
+          <Text style={{ fontSize: 16, fontWeight: "600", color: token("foreground") }}>
+            编辑 Bot
+          </Text>
+
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>名字</Text>
+            <Input
+              value={draftName()}
+              onChange={({ value }) => draftName.set(value)}
+              placeholder="研究员"
+              style={{
+                height: 40,
+                fontSize: 14.5,
+                color: token("foreground"),
+                placeholderColor: token("muted-foreground"),
+                paddingHorizontal: 10,
+                borderRadius: 10,
+                backgroundColor: token("muted"),
+              }}
+            />
+          </View>
+
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>一句话说明</Text>
+            <Input
+              value={draftSubtitle()}
+              onChange={({ value }) => draftSubtitle.set(value)}
+              placeholder="把好奇变成答案"
+              style={{
+                height: 40,
+                fontSize: 14.5,
+                color: token("foreground"),
+                placeholderColor: token("muted-foreground"),
+                paddingHorizontal: 10,
+                borderRadius: 10,
+                backgroundColor: token("muted"),
+              }}
+            />
+          </View>
+
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>系统提示词</Text>
+            <Input
+              value={draftPrompt()}
+              onChange={({ value }) => draftPrompt.set(value)}
+              multiline
+              placeholder="你是一位…"
+              style={{
+                height: 96,
+                fontSize: 14,
+                lineHeight: 20,
+                color: token("foreground"),
+                placeholderColor: token("muted-foreground"),
+                paddingHorizontal: 10,
+                paddingVertical: 9,
+                borderRadius: 10,
+                backgroundColor: token("muted"),
+              }}
+            />
+          </View>
+
+          <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+            <View
+              onPress={() => remove(editing()!)}
+              role="button"
+              accessibilityLabel="删除"
+              style={{
+                height: 36,
+                paddingHorizontal: 14,
+                borderRadius: 18,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: token("muted"),
+              }}
+            >
+              <Text style={{ fontSize: 13.5, color: token("destructive") }}>删除</Text>
+            </View>
+            <View
+              onPress={() => editing.set(null)}
+              role="button"
+              accessibilityLabel="取消"
+              style={{
+                height: 36,
+                paddingHorizontal: 14,
+                borderRadius: 18,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: token("muted"),
+              }}
+            >
+              <Text style={{ fontSize: 13.5, color: token("foreground") }}>取消</Text>
+            </View>
+            <View
+              onPress={save}
+              role="button"
+              accessibilityLabel="保存"
+              style={{
+                height: 36,
+                paddingHorizontal: 16,
+                borderRadius: 18,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: token("primary"),
+              }}
+            >
+              <Text style={{ fontSize: 13.5, fontWeight: "600", color: token("primary-foreground") }}>
+                保存
+              </Text>
+            </View>
+          </View>
+        </View>
+      </If>
+    </View>
+  );
+}

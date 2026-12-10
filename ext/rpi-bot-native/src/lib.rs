@@ -2,19 +2,21 @@
 //! `App.tsx` imports from `rpi-bot-native`. Their TypeScript declarations are
 //! generated from these types into `.nsh/types/rpi-bot-native.d.ts`.
 //!
-//! Phase 1 结构：
+//! 结构：
+//! - `bots`    — Bot 档案（名字、角色、系统提示词），存 `~/.rpi-bot/bots.json`
 //! - `bridge`  — `AgentEvent` → `UiDelta`，channel + `async fn` 拉取
-//! - `runtime` — 专用 Tokio runtime + 长驻 `AgentHarness`
+//! - `runtime` — 专用 Tokio runtime + 每个 Bot 一个长驻 `AgentHarness`
 //!
-//! `Bridge` 是唯一暴露给 TSX 的入口。`Badge` / `Format` / `Counter` 是脚手架
-//! 自带的示例，暂时保留以便 `App.test.tsx` 继续通过。
+//! `Bridge` 是唯一暴露给 TSX 的入口。
 
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+pub mod bots;
 pub mod bridge;
 pub mod runtime;
 
+use bots::BotProfile;
 use bridge::UiDelta;
 
 /// What the nshm exports to TSX, imported from `rpi-bot-native`.
@@ -24,7 +26,8 @@ fn native(registry: &mut Registry) {
         .register::<Badge>()
         .module::<Format>()
         .class::<Counter>()
-        .module::<Bridge>();
+        .module::<Bridge>()
+        .module::<Bots>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -36,7 +39,6 @@ impl Bridge {
     /// 拉取一批待渲染的增量。
     ///
     /// 空时 `await` 到有数据才返回，所以 TSX 侧的 `while` 循环不会空转。
-    /// 单批上限 64 条，避免一次跨语言传太多。
     pub async fn next_events() -> Vec<UiDelta> {
         bridge::next_batch(64).await
     }
@@ -56,7 +58,7 @@ impl Bridge {
         runtime::abort().await
     }
 
-    /// 当前会话 id。
+    /// 当前会话 id（等于当前 Bot id）。
     pub fn session_id() -> String {
         runtime::session_id()
     }
@@ -65,10 +67,52 @@ impl Bridge {
     pub fn model_label() -> String {
         runtime::model_label()
     }
+
+    /// 切换当前 Bot，返回切换后的 id。
+    pub fn select_bot(id: String) -> Result<String, String> {
+        runtime::select_bot(id)
+    }
+
+    /// 当前 Bot id。
+    pub fn current_bot() -> String {
+        runtime::current_bot()
+    }
+}
+
+/// Bot 档案管理：列表、新建、修改、删除。
+#[module]
+pub struct Bots;
+
+#[module]
+impl Bots {
+    /// 全部 Bot，按创建顺序。
+    pub fn list() -> Vec<BotProfile> {
+        bots::load_all()
+    }
+
+    /// 新建一个 Bot。
+    pub fn create(name: String, subtitle: String, system_prompt: String) -> Result<BotProfile, String> {
+        bots::create(name, subtitle, system_prompt)
+    }
+
+    /// 改一个 Bot 的档案。
+    pub fn update(
+        id: String,
+        name: String,
+        subtitle: String,
+        system_prompt: String,
+    ) -> Result<BotProfile, String> {
+        bots::update(id, name, subtitle, system_prompt)
+    }
+
+    /// 删一个 Bot。至少留一个。
+    pub fn remove(id: String) -> Result<(), String> {
+        bots::delete(&id)
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 以下为脚手架自带示例，保留以免破坏 App.test.tsx
+// 以下为脚手架自带示例，保留以免破坏旧测试
 // ---------------------------------------------------------------------------
 
 // A component: `<Badge label="…" onPress={…} />`. The function's doc comment
