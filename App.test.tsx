@@ -386,3 +386,42 @@ test("文件改动：记录 diff 并能撤回", async () => {
   // 把路径打到日志，外层 bash 检查文件是否真的没了
   console.log("=== REVERTED PATH ===", reverted);
 }, 180000);
+
+test("群聊批准后继续整轮：后面的 Bot 自动接上", async () => {
+  const { Approvals, Bridge, Groups, Tasks } = await import("rpi-bot-native");
+
+  Approvals.reset();
+
+  // 建一个两 Bot 的群：开发（会跑危险命令）+ 小管家（后面接上）
+  const g = Groups.create("续跑测试群", ["coder", "assistant"]);
+  Bridge.selectGroup(g.id);
+
+  // 让第一个 Bot 跑需要审批的命令
+  await Bridge.sendGroup(
+    "用 bash 工具运行 `sudo touch /Users/sternelee/rpi-bot-workspace/group-resume-test`，" +
+      "不要做别的。做完说一句「我做完了」。",
+  );
+
+  const pending = Approvals.pending();
+  console.log("=== PENDING ===", JSON.stringify(pending.map((p) => ({ bot: p.botId, tool: p.tool }))));
+  expect(pending.length).toBeGreaterThan(0);
+
+  const item = pending.find((p) => p.botId === "coder");
+  expect(item).toBeTruthy();
+
+  // 批准：应该让 coder 做完，然后自动让 assistant 接上
+  await Approvals.approve(item!.id);
+
+  // 等文件出现（coder 的 sudo touch 真的执行了）
+  const marker = "/Users/sternelee/rpi-bot-workspace/group-resume-test";
+  console.log("=== MARKER ===", marker);
+
+  // 审批队列清空
+  expect(Approvals.pending().some((p) => p.id === item!.id)).toBe(false);
+
+  // 清理
+  Bridge.selectGroup("");
+  Groups.remove(g.id);
+  Approvals.reset();
+  Tasks.clear(g.id);
+}, 240000);

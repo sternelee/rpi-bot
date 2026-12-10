@@ -51,6 +51,42 @@ struct Inner {
 
 static INNER: OnceLock<Inner> = OnceLock::new();
 
+/// 群聊被审批打断时的断点：批准后从这里接着跑剩下的 Bot。
+#[derive(Clone)]
+struct GroupCheckpoint {
+    group_id: String,
+    /// 用户最初发的那条消息。
+    text: String,
+    /// 被审批拦下的那个 Bot。
+    blocked_bot: String,
+    /// 还没发言的 Bot id，按顺序。
+    remaining: Vec<String>,
+    /// 已经说过的话，后面的人要接着它说。
+    transcript: String,
+}
+
+static CHECKPOINT: OnceLock<Mutex<Option<GroupCheckpoint>>> = OnceLock::new();
+
+fn checkpoint() -> &'static Mutex<Option<GroupCheckpoint>> {
+    CHECKPOINT.get_or_init(|| Mutex::new(None))
+}
+
+fn save_checkpoint(cp: GroupCheckpoint) {
+    *checkpoint().lock().unwrap() = Some(cp);
+}
+
+fn take_checkpoint() -> Option<GroupCheckpoint> {
+    checkpoint().lock().unwrap().take()
+}
+
+fn peek_checkpoint_group() -> Option<String> {
+    checkpoint()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.group_id.clone())
+}
+
 /// 每个 Bot 最近一次的原始指令。批准后用它续跑，模型才知道要接着做什么。
 static LAST_PROMPT: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -554,39 +590,55 @@ pub async fn send_group_prompt(text: String) -> Result<String, String> {
         return Err("群里没有 Bot".into());
     }
 
-    let inner = inner();
-    let session_id = group_id.clone();
+    // 新一轮开始，清掉上一轮的断点。
+    let _ = take_checkpoint();
 
-    // 一个订阅覆盖整轮群聊：每个 Bot 的事件都进同一个 channel，
-    // UI 靠 UiDelta.session_id 和 speaker 区分是谁在说。
+    let inner = inner();
     let rx = inner.emitter.subscribe();
+    let sid = group_id.clone();
     inner.runtime.handle().spawn(async move {
-        bridge::spawn_pump(rx, session_id);
+        bridge::spawn_pump(rx, sid);
     });
 
-    // 已经说过的话，按发言顺序累积。
-    let mut transcript = String::new();
-    let mut last_run = String::new();
-    // 这一轮开始前的待审批数量，用来判断某个 Bot 是否被拦下了。
-    let pending_before = approval::list_pending().len();
+    run_group_round(&group, &text, group.bot_ids.clone(), String::new()).await
+}
 
-    for (i, bot_id) in group.bot_ids.iter().enumerate() {
+/// 跑一轮群聊：从 `remaining` 里的 Bot 开始，依次发言。
+///
+/// 中途有 Bot 被审批拦下就存断点并停下——批准后从断点接着跑剩下的。
+async fn run_group_round(
+    group: &groups::Group,
+    text: &str,
+    remaining: Vec<String>,
+    transcript: String,
+) -> Result<String, String> {
+    let group_id = group.id.clone();
+    let mut transcript = transcript;
+    let mut last_run = String::new();
+    let pending_before = approval::list_pending().len();
+    let total = remaining.len();
+
+    for (i, bot_id) in remaining.iter().enumerate() {
         let Some(bot) = bots::find(bot_id) else {
             continue;
         };
 
-        // 告诉 UI 现在轮到谁。
         bridge::push(bridge::UiDelta::speaker(&group_id, &bot.id, &bot.name, bot.color));
-        // 记下这个 Bot 这轮要做什么，批准后靠它续跑。
-        remember_prompt(&bot.id, &text);
+        remember_prompt(&bot.id, text);
 
-        let prompt = if i == 0 {
-            format!("{text}\n\n（你在群聊「{}」里，成员有：{}。请从你的角色出发回应。）",
+        // 第一个发言的人（且没有前面的 transcript）给群成员介绍；
+        // 否则带上前面说过的话。
+        let prompt = if transcript.is_empty() {
+            format!(
+                "{text}\n\n（你在群聊「{}」里，成员有：{}。请从你的角色出发回应。）",
                 group.name,
-                group.bot_ids.iter()
+                group
+                    .bot_ids
+                    .iter()
                     .filter_map(|id| bots::find(id).map(|b| b.name))
                     .collect::<Vec<_>>()
-                    .join("、"))
+                    .join("、")
+            )
         } else {
             format!(
                 "{text}\n\n（你在群聊「{}」里。前面已经有人说过话，接着往下说，\n\
@@ -607,29 +659,129 @@ pub async fn send_group_prompt(text: String) -> Result<String, String> {
         match harness.prompt_text(&prompt, Vec::new()).await {
             Ok(result) => {
                 last_run = result.run_id;
-                // 从 harness 的会话里读回这一轮说了什么，拼进 transcript。
-                // 用固定前缀标注是谁说的，后面的 Bot 才知道。
-                transcript.push_str(&format!("【{}】\n{}\n\n", bot.name, bot_reply_text(&harness, &bot.name).await));
+                transcript.push_str(&format!(
+                    "【{}】\n{}\n\n",
+                    bot.name,
+                    bot_reply_text(&harness, &bot.name).await
+                ));
             }
             Err(e) => {
                 bridge::push(bridge::UiDelta::error(&group_id, format!("{}：{e}", bot.name)));
             }
         }
 
-        // 这个 Bot 被审批拦下了？停下这一轮，等用户处理。
-        //
-        // 不继续跑后面的 Bot，否则他们会接着一个「还没做成」的半成品往下说，
-        // 而用户批准后那个被拦的 Bot 也不会自动重试。
+        // 被审批拦下了？存断点，剩下的等批准后再跑。
         if approval::list_pending().len() > pending_before {
-            bridge::push(bridge::UiDelta::error(
-                &group_id,
-                format!("{} 的操作在等确认，这一轮先停在这里。处理完再发一次让群里继续。", bot.name),
-            ));
+            let rest: Vec<String> = remaining[i + 1..].to_vec();
+            if rest.is_empty() {
+                // 它是最后一个，没有「剩下的」要跑，不用存断点。
+                bridge::push(bridge::UiDelta::error(
+                    &group_id,
+                    format!("{} 的操作在等确认。批准后它会接着做完。", bot.name),
+                ));
+            } else {
+                save_checkpoint(GroupCheckpoint {
+                    group_id: group_id.clone(),
+                    text: text.to_string(),
+                    blocked_bot: bot.id.clone(),
+                    remaining: rest.clone(),
+                    transcript: transcript.clone(),
+                });
+                let names = rest
+                    .iter()
+                    .filter_map(|id| bots::find(id).map(|b| b.name))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                bridge::push(bridge::UiDelta::error(
+                    &group_id,
+                    format!(
+                        "{} 的操作在等确认，这一轮停在这里。批准后会自动接着让 {} 发言。",
+                        bot.name, names
+                    ),
+                ));
+            }
             break;
         }
     }
 
+    let _ = total;
     Ok(last_run)
+}
+
+/// 让被拦的那个 Bot 把批准的操作做完，返回它这一轮的发言（拼进 transcript）。
+async fn resume_one_bot_in_group(
+    cp: &GroupCheckpoint,
+    reason: &str,
+    detail: &str,
+) -> Result<Option<String>, String> {
+    let Some(bot) = bots::find(&cp.blocked_bot) else {
+        return Ok(None);
+    };
+    let harness = harness_for_bot(&bot.id)?;
+
+    bridge::push(bridge::UiDelta::speaker(
+        &cp.group_id,
+        &bot.id,
+        &bot.name,
+        bot.color,
+    ));
+
+    let original = recall_prompt(&bot.id).unwrap_or_default();
+    let resume = format!(
+        "用户已经批准你执行这条命令（{reason}）：\n\n{detail}\n\n\
+         现在直接重新调用同一个工具执行它，不要再说「在等确认」。\n\
+         执行完把结果简短告诉群里。"
+    );
+    let prompt = if original.is_empty() {
+        resume
+    } else {
+        format!("（你原本在做：{original}）\n\n{resume}")
+    };
+
+    harness
+        .prompt_text(&prompt, Vec::new())
+        .await
+        .map_err(|e| format!("续跑失败：{e}"))?;
+
+    let said = bot_reply_text(&harness, &bot.name).await;
+    Ok(Some(format!("【{}】\n{}\n\n", bot.name, said)))
+}
+
+/// 批准后继续整轮：跑完被拦的那个 Bot，再接着跑群里剩下的。
+async fn resume_group_round(
+    cp: GroupCheckpoint,
+    reason: &str,
+    detail: &str,
+) -> Result<(), String> {
+    let Some(group) = groups::find(&cp.group_id) else {
+        return Err(format!("没有这个群：{}", cp.group_id));
+    };
+
+    // 先让被拦的那个 Bot 把批准的操作做完，再把它的发言拼进 transcript。
+    let resumed = resume_one_bot_in_group(&cp, reason, detail).await?;
+    let transcript = match resumed {
+        Some(said) if !said.is_empty() => format!("{}{}", cp.transcript, said),
+        _ => cp.transcript.clone(),
+    };
+
+    if cp.remaining.is_empty() {
+        return Ok(());
+    }
+
+    bridge::push(bridge::UiDelta::error(
+        &cp.group_id,
+        format!(
+            "确认完成，继续让 {} 发言。",
+            cp.remaining
+                .iter()
+                .filter_map(|id| bots::find(id).map(|b| b.name))
+                .collect::<Vec<_>>()
+                .join("、")
+        ),
+    ));
+
+    run_group_round(&group, &cp.text, cp.remaining, transcript).await?;
+    Ok(())
 }
 
 /// 读回某个 harness 最后一条 assistant 消息的正文。
@@ -674,6 +826,21 @@ fn entry_as_assistant_text(entry: &rpi_harness::session::types::Entry) -> Option
 ///   3. 它重新调用同一个工具时，`is_approved` 命中，直接放行
 pub async fn approve_and_resume(id: String) -> Result<(), String> {
     let item = approval::approve(&id)?;
+
+    // 群聊里被拦的：有断点就接着跑整轮。
+    if let Some(cp) = take_checkpoint() {
+        if cp.group_id == current_group() {
+            let rx = inner().emitter.subscribe();
+            let sid = cp.group_id.clone();
+            inner().runtime.handle().spawn(async move {
+                bridge::spawn_pump(rx, sid);
+            });
+            return resume_group_round(cp, &item.reason, &item.detail).await;
+        }
+        // 断点不属于当前群，放回去。
+        save_checkpoint(cp);
+    }
+
     let harness = harness_for_bot(&item.bot_id)?;
 
     // 原始指令：模型需要它才知道该接着做什么。
