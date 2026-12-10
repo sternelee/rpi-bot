@@ -118,11 +118,12 @@ pub fn workspace_root() -> PathBuf {
 ///
 /// 危险调用返回 `block: true`，模型会收到一条「等待用户确认」的错误结果，
 /// 于是停下来问用户。用户批准后指纹进白名单，模型重试同一调用时放行。
-fn make_guard(bot_id: String) -> rpi_agent::hooks::BeforeToolCall {
+fn make_guard(bot_id: String, bot_name: String) -> rpi_agent::hooks::BeforeToolCall {
     Arc::new(move |ctx, _signal| {
         let tool = ctx.tool_call.name.clone();
         let args = ctx.args.clone();
         let bot = bot_id.clone();
+        let name = bot_name.clone();
         Box::pin(async move {
             let Some((level, reason)) = approval::classify(&tool, &args) else {
                 return None; // 安全调用，直接放行
@@ -131,13 +132,19 @@ fn make_guard(bot_id: String) -> rpi_agent::hooks::BeforeToolCall {
                 return None; // 用户已经批准过这一次
             }
 
-            let item = approval::enqueue(&tool, &args, level, reason);
+            let item = approval::enqueue(&bot, &name, &tool, &args, level, reason);
+            // 事件挂在「当前会话」上：群里是群 id，私聊是 bot id。
+            // UI 靠 session_id 决定把卡片放进哪个对话。
+            let session = current_group();
+            let session = if session.is_empty() { bot.clone() } else { session };
             bridge::push(bridge::UiDelta::approval(
-                &bot,
+                &session,
                 &item.id,
                 &item.tool,
                 &item.detail,
                 &item.reason,
+                &item.bot_id,
+                &item.bot_name,
             ));
 
             Some(rpi_agent::types::BeforeToolCallResult {
@@ -349,7 +356,7 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
             system_prompt: Some(compose_system_prompt(&system_prompt, &workspace)),
             session,
             agent_emitter: Some(emitter),
-            before_tool_call: Some(make_guard(bot_id.clone())),
+            before_tool_call: Some(make_guard(bot_id.clone(), bot.name.clone())),
             ..Default::default()
         })
         .await
@@ -481,6 +488,8 @@ pub async fn send_group_prompt(text: String) -> Result<String, String> {
     // 已经说过的话，按发言顺序累积。
     let mut transcript = String::new();
     let mut last_run = String::new();
+    // 这一轮开始前的待审批数量，用来判断某个 Bot 是否被拦下了。
+    let pending_before = approval::list_pending().len();
 
     for (i, bot_id) in group.bot_ids.iter().enumerate() {
         let Some(bot) = bots::find(bot_id) else {
@@ -524,6 +533,18 @@ pub async fn send_group_prompt(text: String) -> Result<String, String> {
             Err(e) => {
                 bridge::push(bridge::UiDelta::error(&group_id, format!("{}：{e}", bot.name)));
             }
+        }
+
+        // 这个 Bot 被审批拦下了？停下这一轮，等用户处理。
+        //
+        // 不继续跑后面的 Bot，否则他们会接着一个「还没做成」的半成品往下说，
+        // 而用户批准后那个被拦的 Bot 也不会自动重试。
+        if approval::list_pending().len() > pending_before {
+            bridge::push(bridge::UiDelta::error(
+                &group_id,
+                format!("{} 的操作在等确认，这一轮先停在这里。处理完再发一次让群里继续。", bot.name),
+            ));
+            break;
         }
     }
 

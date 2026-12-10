@@ -161,6 +161,11 @@ impl Approvals {
         approval::list_pending()
     }
 
+    /// 只留这些 Bot 发起的待审批。群聊里用它筛出本群该看到的。
+    pub fn pending_for(bot_ids: Vec<String>) -> Vec<PendingApproval> {
+        approval::list_pending_for(&bot_ids)
+    }
+
     /// 批准一条。批准后模型重试同一调用会直接放行。
     pub fn approve(id: String) -> Result<(), String> {
         approval::approve(&id)

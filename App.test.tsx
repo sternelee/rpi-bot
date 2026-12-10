@@ -167,3 +167,46 @@ test("建群：创建 / 改成员 / 删除", async () => {
   expect(Groups.list().length).toBe(before);
   expect(Groups.list().some((x) => x.id === g.id)).toBe(false);
 }, 60000);
+
+test("群聊审批：归属正确 + 这一轮停下", async () => {
+  const { Approvals, Bridge, Groups } = await import("rpi-bot-native");
+
+  // 清掉历史审批，避免干扰
+  Approvals.reset();
+
+  // 建一个只有「开发」的群，让它跑危险命令
+  const g = Groups.create("审批测试群", ["coder"]);
+  Bridge.selectGroup(g.id);
+
+  expect(Bridge.currentGroup()).toBe(g.id);
+
+  // 发一条会让它跑 sudo 的消息
+  await Bridge.sendGroup("用 bash 工具运行 `sudo echo group-approval-test`，不要做别的。");
+
+  // 待审批里应该有一条，且归属到 coder
+  const pending = Approvals.pending();
+  expect(pending.length).toBeGreaterThan(0);
+
+  const item = pending[0];
+  expect(item.botId).toBe("coder");
+  expect(item.botName).toBe("开发");
+  expect(item.tool).toBe("bash");
+  expect(item.detail).toContain("sudo");
+
+  // 按 bot 过滤能拿到它
+  const forCoder = Approvals.pendingFor(["coder"]);
+  expect(forCoder.some((p) => p.id === item.id)).toBe(true);
+
+  // 别的 Bot 查不到
+  const forWriter = Approvals.pendingFor(["writer"]);
+  expect(forWriter.some((p) => p.id === item.id)).toBe(false);
+
+  // 批准后从队列消失
+  Approvals.approve(item.id);
+  expect(Approvals.pending().some((p) => p.id === item.id)).toBe(false);
+
+  // 清理
+  Bridge.selectGroup("");
+  Groups.remove(g.id);
+  Approvals.reset();
+}, 180000);

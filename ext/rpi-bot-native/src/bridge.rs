@@ -133,6 +133,8 @@ impl UiDelta {
         tool: &str,
         detail: &str,
         reason: &str,
+        bot_id: &str,
+        bot_name: &str,
     ) -> Self {
         Self {
             kind: "approval".into(),
@@ -140,8 +142,9 @@ impl UiDelta {
             text: tool.into(),
             call_id: id.into(),
             is_error: false,
-            detail: format!("{reason}｜{detail}"),
-            speaker: String::new(),
+            // 原因｜命令｜bot_id｜bot_name
+            detail: format!("{reason}｜{detail}｜{bot_id}｜{bot_name}"),
+            speaker: bot_id.into(),
         }
     }
 

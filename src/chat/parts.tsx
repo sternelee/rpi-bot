@@ -299,12 +299,16 @@ export function SuggestionCard(props: {
   );
 }
 
-/** 危险调用的审批卡：说明要做什么、为什么危险，给允许/拒绝。 */
+/** 危险调用的审批卡：说明谁想做什么、为什么危险，给允许/拒绝。 */
 export function ApprovalCard(props: {
   tool: string;
   detail: string;
   reason: string;
   level: string;
+  /** 发起这个调用的 Bot 名。群聊里必填，私聊可空。 */
+  botName?: string;
+  /** 群聊里显示 Bot 头像。 */
+  botColor?: number;
   onApprove: () => void;
   onDeny: () => void;
 }) {
@@ -336,7 +340,7 @@ export function ApprovalCard(props: {
         </View>
         <View style={{ flex: 1, gap: 1 }}>
           <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
-            需要你确认
+            {props.botName ? `${props.botName} 需要你确认` : "需要你确认"}
           </Text>
           <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
             {props.reason}

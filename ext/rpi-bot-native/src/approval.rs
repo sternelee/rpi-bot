@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 pub struct PendingApproval {
     /// 指纹，批准时用它回填。
     pub id: String,
+    /// 发起这个调用的 Bot id。群聊里靠它归属。
+    pub bot_id: String,
+    /// Bot 的显示名，卡片上写「研究员 想运行…」。
+    pub bot_name: String,
     /// 工具名，如 `bash`。
     pub tool: String,
     /// 参数摘要，给用户看「要跑什么」。
@@ -155,7 +159,14 @@ pub fn is_approved(tool: &str, args: &serde_json::Value) -> bool {
 }
 
 /// 记一条待审批，返回给 UI 的记录。
-pub fn enqueue(tool: &str, args: &serde_json::Value, level: &str, reason: &str) -> PendingApproval {
+pub fn enqueue(
+    bot_id: &str,
+    bot_name: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    level: &str,
+    reason: &str,
+) -> PendingApproval {
     let id = fingerprint(tool, args);
     let detail = match tool {
         "bash" => args
@@ -171,6 +182,8 @@ pub fn enqueue(tool: &str, args: &serde_json::Value, level: &str, reason: &str) 
     };
     let item = PendingApproval {
         id: id.clone(),
+        bot_id: bot_id.to_string(),
+        bot_name: bot_name.to_string(),
         tool: tool.to_string(),
         detail,
         reason: reason.to_string(),
@@ -188,6 +201,17 @@ pub fn enqueue(tool: &str, args: &serde_json::Value, level: &str, reason: &str) 
 /// 全部待审批。
 pub fn list_pending() -> Vec<PendingApproval> {
     pending().lock().unwrap().clone()
+}
+
+/// 只留这些 Bot 发起的待审批。群聊里用它筛出本群该看到的。
+pub fn list_pending_for(bot_ids: &[String]) -> Vec<PendingApproval> {
+    pending()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| bot_ids.iter().any(|b| b == &p.bot_id))
+        .cloned()
+        .collect()
 }
 
 /// 批准一条：记进白名单并从队列移除。

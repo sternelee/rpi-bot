@@ -71,6 +71,9 @@ interface ApprovalItem {
   detail: string;
   reason: string;
   level: string;
+  /** 发起这个调用的 Bot。群聊里靠它归属到具体 Bot。 */
+  botId: string;
+  botName: string;
 }
 
 /** 每个 Bot 的会话历史，切回来还在。 */
@@ -274,20 +277,25 @@ function App() {
         // 群聊里轮到某个 Bot 发言：把当前 live 消息的说话人切过去。
         liveSpeaker.set(d.text);
       } else if (d.kind === "approval") {
-        // detail 是「原因｜命令」，拆开显示。
-        const sep = d.detail.indexOf("｜");
-        const reason = sep >= 0 ? d.detail.slice(0, sep) : d.detail;
-        const cmd = sep >= 0 ? d.detail.slice(sep + 1) : "";
-        liveApprovals.set([
-          ...liveApprovals(),
-          {
-            id: d.callId,
-            tool: d.text,
-            detail: cmd,
-            reason,
-            level: reason.includes("提权") || reason.includes("删除") ? "high" : "medium",
-          },
-        ]);
+        // detail 是「原因｜命令｜bot_id｜bot_name」。
+        const parts = d.detail.split("｜");
+        const reason = parts[0] ?? "";
+        const cmd = parts[1] ?? "";
+        const botId = parts[2] ?? d.speaker ?? "";
+        const botName = parts[3] ?? "";
+        const item: ApprovalItem = {
+          id: d.callId,
+          tool: d.text,
+          detail: cmd,
+          reason,
+          level: reason.includes("提权") || reason.includes("删除") ? "high" : "medium",
+          botId,
+          botName,
+        };
+        // 同一条不重复入列（模型可能重试同一调用）。
+        if (!liveApprovals().some((a) => a.id === item.id)) {
+          liveApprovals.set([...liveApprovals(), item]);
+        }
       } else if (d.kind === "usage") {
         const parts = d.detail.split(",");
         usage.update((u) => ({
@@ -494,6 +502,8 @@ function App() {
                   detail={a().detail}
                   reason={a().reason}
                   level={a().level}
+                  botName={inGroup() ? a().botName : undefined}
+                  botColor={botOf(a().botId)?.color ?? 0}
                   onApprove={() => {
                     Approvals.approve(a().id);
                     setMessages(
