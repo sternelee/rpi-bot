@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, JsObject)]
 pub struct UiDelta {
     /// `text` | `thinking` | `toolStart` | `toolEnd` | `turnDone` | `error`
-    /// | `lagged` | `approval`
+    /// | `lagged` | `approval` | `usage`
     pub kind: String,
     /// 产生这条增量的会话。
     pub session_id: String,
@@ -136,6 +136,18 @@ impl UiDelta {
         }
     }
 
+    /// 一轮结束时的用量：`text` = 模型请求数，`detail` = "输入,输出,工具数"。
+    pub(crate) fn usage(session_id: &str, requests: u32, input: u64, output: u64, tools: u32) -> Self {
+        Self {
+            kind: "usage".into(),
+            session_id: session_id.into(),
+            text: requests.to_string(),
+            call_id: String::new(),
+            is_error: false,
+            detail: format!("{input},{output},{tools}"),
+        }
+    }
+
     fn lagged(session_id: &str, dropped: u64) -> Self {
         Self {
             kind: "lagged".into(),
@@ -240,6 +252,19 @@ pub(crate) fn spawn_pump(
                         &session_id,
                         format!("重试 #{attempt}：{error}"),
                     ));
+                }
+                AgentEvent::TurnEnd { message, .. } => {
+                    // 从 assistant message 里取这一轮的 token 用量。
+                    if let rpi_agent::AgentMessage::Assistant(a) = &message {
+                        let u = &a.usage;
+                        let _ = tx.send(UiDelta::usage(
+                            &session_id,
+                            1,
+                            u.input as u64,
+                            u.output as u64,
+                            0,
+                        ));
+                    }
                 }
                 AgentEvent::AgentEnd { .. } => {
                     let _ = tx.send(UiDelta::turn_done(&session_id));

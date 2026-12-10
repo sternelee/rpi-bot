@@ -26,6 +26,9 @@ import {
   ApprovalCard,
   AssistantHeader,
   Caret,
+  FilterChip,
+  ModeSwitch,
+  UsageBar,
   ErrorRow,
   Spinner,
   SuggestionCard,
@@ -92,6 +95,13 @@ function App() {
   const inputHeight = signal(20);
   const following = signal(true);
   const query = signal("");
+  /** 侧边栏筛选：all / pending（有待审批）/ recent（今天聊过）。 */
+  const filter = signal<"all" | "pending" | "recent">("all");
+  /** 执行模式：execute 正常干活，plan 只规划。 */
+  const mode = signal(Bridge.mode());
+  /** 这一轮的用量统计。 */
+  const usage = signal({ requests: 0, input: 0, output: 0, tools: 0, ms: 0 });
+  let runStartedAt = 0;
   const drawer = signal(false);
   const settings = signal(false);
 
@@ -172,6 +182,10 @@ function App() {
     liveApprovals.set([]);
     liveThinkingSeconds.set(null);
     running.set(false);
+    if (runStartedAt > 0) {
+      usage.update((u) => ({ ...u, ms: Date.now() - runStartedAt }));
+      runStartedAt = 0;
+    }
   };
 
   const apply = (deltas: UiDelta[]) => {
@@ -184,6 +198,7 @@ function App() {
         pendingThinking += d.text;
         flush();
       } else if (d.kind === "toolStart") {
+        usage.update((u) => ({ ...u, tools: u.tools + 1 }));
         liveTools.set([
           ...liveTools(),
           { id: d.callId || `t${seq++}`, name: d.text, state: "running", detail: d.detail },
@@ -216,6 +231,15 @@ function App() {
             level: reason.includes("提权") || reason.includes("删除") ? "high" : "medium",
           },
         ]);
+      } else if (d.kind === "usage") {
+        const parts = d.detail.split(",");
+        usage.update((u) => ({
+          requests: u.requests + Number(d.text || 1),
+          input: u.input + Number(parts[0] || 0),
+          output: u.output + Number(parts[1] || 0),
+          tools: u.tools,
+          ms: u.ms,
+        }));
       } else if (d.kind === "error") {
         freeze("error", d.text);
       } else if (d.kind === "turnDone") {
@@ -263,6 +287,8 @@ function App() {
     thinkStartedAt = 0;
     pendingText = "";
     pendingThinking = "";
+    runStartedAt = Date.now();
+    usage.set({ requests: 0, input: 0, output: 0, tools: 0, ms: 0 });
 
     void pump();
 
@@ -338,12 +364,20 @@ function App() {
     ];
   };
 
+  const pendingCount = () => Approvals.pending().length;
+
   const filteredBots = () => {
     const q = query().trim().toLowerCase();
-    if (!q) return botList();
-    return botList().filter(
-      (b) => b.name.toLowerCase().includes(q) || b.subtitle.toLowerCase().includes(q),
-    );
+    let list = botList();
+    if (q) {
+      list = list.filter(
+        (b) => b.name.toLowerCase().includes(q) || b.subtitle.toLowerCase().includes(q),
+      );
+    }
+    if (filter() === "recent") {
+      list = list.filter((b) => (histories()[b.id] ?? []).length > 0);
+    }
+    return list;
   };
 
   const renderMessage = (m: () => Message) => {
@@ -546,6 +580,35 @@ function App() {
         </View>
       </View>
 
+      {/* 筛选 chip */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 10,
+          paddingBottom: 8,
+        }}
+      >
+        <FilterChip
+          label="待办"
+          count={pendingCount()}
+          tone="warn"
+          active={filter() === "pending"}
+          onPress={() => filter.set(filter() === "pending" ? "all" : "pending")}
+        />
+        <FilterChip
+          label="聊过"
+          active={filter() === "recent"}
+          onPress={() => filter.set(filter() === "recent" ? "all" : "recent")}
+        />
+        <FilterChip
+          label="全部"
+          active={filter() === "all"}
+          onPress={() => filter.set("all")}
+        />
+      </View>
+
       {/* Bot 列表 */}
       <Scroll style={{ flex: 1 }} contentClass="px-2 pb-2">
         <Each of={filteredBots()} key={(b) => b.id}>
@@ -554,7 +617,11 @@ function App() {
             return (
               <BotRow
                 name={b.name}
-                subtitle={b.subtitle}
+                subtitle={
+                  b.id === currentBot() && pendingCount() > 0
+                    ? "等你处理"
+                    : b.subtitle
+                }
                 color={b.color}
                 selected={b.id === currentBot()}
                 onPress={() => switchBot(b.id)}
@@ -710,6 +777,28 @@ function App() {
           backgroundColor: token("background"),
         }}
       >
+        <View style={column()}>
+          <ModeSwitch
+            mode={mode()}
+            onChange={(m) => {
+              Bridge.setMode(m);
+              mode.set(m);
+            }}
+          />
+        </View>
+
+        <If when={usage().requests > 0}>
+          <View style={column()}>
+            <UsageBar
+              requests={usage().requests}
+              input={usage().input}
+              output={usage().output}
+              tools={usage().tools}
+              ms={usage().ms}
+            />
+          </View>
+        </If>
+
         <View
           style={{
             ...column(),
@@ -810,7 +899,31 @@ function App() {
 
   return (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: token("background") }}>
-      <If when={settings()}>
+      <If
+        when={settings()}
+        else={
+          <>
+            <If when={wide()}>{sidebar()}</If>
+            {chat()}
+            <If when={!wide() && drawer()}>
+              <View
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  backgroundColor: "rgba(0,0,0,0.35)",
+                }}
+                onPress={() => drawer.set(false)}
+              />
+              <View style={{ position: "absolute", top: 0, left: 0, bottom: 0 }}>
+                {sidebar()}
+              </View>
+            </If>
+          </>
+        }
+      >
         <SettingsScreen
           onClose={() => {
             settings.set(false);
@@ -818,24 +931,6 @@ function App() {
             currentBot.set(Bridge.currentBot());
           }}
         />
-      </If>
-      <If when={!settings()}>
-        <If when={wide()}>{sidebar()}</If>
-        {chat()}
-        <If when={!wide() && drawer()}>
-          <View
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              right: 0,
-              bottom: 0,
-              backgroundColor: "rgba(0,0,0,0.35)",
-            }}
-            onPress={() => drawer.set(false)}
-          />
-          <View style={{ position: "absolute", top: 0, left: 0, bottom: 0 }}>{sidebar()}</View>
-        </If>
       </If>
     </View>
   );

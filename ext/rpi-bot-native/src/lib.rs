@@ -88,6 +88,16 @@ impl Bridge {
     pub fn workspace() -> String {
         runtime::workspace_root().to_string_lossy().into_owned()
     }
+
+    /// 切换模式：`execute` 正常干活，`plan` 只规划不动手。
+    pub fn set_mode(mode: String) -> Result<String, String> {
+        runtime::set_mode(mode)
+    }
+
+    /// 当前模式。
+    pub fn mode() -> String {
+        runtime::current_mode()
+    }
 }
 
 /// Bot 档案管理：列表、新建、修改、删除。

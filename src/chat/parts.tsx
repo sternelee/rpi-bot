@@ -408,3 +408,153 @@ export function ApprovalCard(props: {
     </View>
   );
 }
+
+/** 侧边栏的筛选 chip：待办 / 记录 / 全部。 */
+export function FilterChip(props: {
+  label: string;
+  count?: number;
+  active: boolean;
+  tone?: "warn" | "info" | "neutral";
+  onPress: () => void;
+}) {
+  const tint =
+    props.tone === "warn"
+      ? "#F59E0B"
+      : props.tone === "info"
+        ? token("primary")
+        : token("muted-foreground");
+  return (
+    <View
+      onPress={props.onPress}
+      role="button"
+      accessibilityLabel={props.label}
+      accessibilityState={{ selected: props.active }}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        height: 28,
+        paddingHorizontal: 10,
+        borderRadius: 14,
+        backgroundColor: props.active ? token("secondary") : "transparent",
+      }}
+    >
+      <Text
+        style={{
+          fontSize: 12.5,
+          fontWeight: props.active ? "600" : "500",
+          color: props.active ? token("secondary-foreground") : token("muted-foreground"),
+        }}
+      >
+        {props.label}
+      </Text>
+      {props.count !== undefined && props.count > 0 ? (
+        <View
+          style={{
+            minWidth: 16,
+            height: 16,
+            borderRadius: 8,
+            paddingHorizontal: 4,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: tint,
+          }}
+        >
+          <Text style={{ fontSize: 10, fontWeight: "700", color: "#FFFFFF" }}>
+            {props.count}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/** 执行 / 只规划 的分段切换。 */
+export function ModeSwitch(props: { mode: string; onChange: (m: string) => void }) {
+  const plan = props.mode === "plan";
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingHorizontal: 11,
+        paddingVertical: 8,
+        borderRadius: 12,
+        backgroundColor: plan ? token("secondary") : token("muted"),
+      }}
+    >
+      <Glyph
+        name={plan ? "brain" : "terminal"}
+        size={14}
+        tint={plan ? token("secondary-foreground") : token("muted-foreground")}
+      />
+      <Text
+        style={{
+          flex: 1,
+          fontSize: 12.5,
+          color: plan ? token("secondary-foreground") : token("muted-foreground"),
+        }}
+      >
+        {plan ? "只规划：只看和分析，不会改文件或运行命令" : "执行：可以改文件、跑命令"}
+      </Text>
+      <View
+        onPress={() => props.onChange(plan ? "execute" : "plan")}
+        role="button"
+        accessibilityLabel={plan ? "改成执行" : "改成只规划"}
+        style={{
+          height: 26,
+          paddingHorizontal: 10,
+          borderRadius: 13,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: token("card"),
+          borderWidth: 1,
+          borderColor: token("border"),
+        }}
+      >
+        <Text style={{ fontSize: 12, fontWeight: "600", color: token("foreground") }}>
+          {plan ? "改成执行" : "只规划"}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+/** 这一轮用了多少：请求数、token、工具数、时长。 */
+export function UsageBar(props: {
+  requests: number;
+  input: number;
+  output: number;
+  tools: number;
+  ms: number;
+}) {
+  const secs = Math.max(0, Math.round(props.ms / 1000));
+  const time =
+    secs >= 60 ? `${Math.floor(secs / 60)} 分 ${secs % 60} 秒` : `${secs} 秒`;
+  const cell = (value: string, label: string) => (
+    <View style={{ flex: 1, gap: 2 }}>
+      <Text style={{ fontSize: 15, fontWeight: "600", color: token("foreground") }}>
+        {value}
+      </Text>
+      <Text style={{ fontSize: 11, color: token("muted-foreground") }}>{label}</Text>
+    </View>
+  );
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        gap: 10,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 12,
+        backgroundColor: token("muted"),
+      }}
+    >
+      {cell(String(props.tools), "工具")}
+      {cell(String(props.requests), "模型请求")}
+      {cell(`${props.input + props.output}`, "token")}
+      {cell(time, "运行时间")}
+    </View>
+  );
+}

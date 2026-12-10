@@ -48,6 +48,28 @@ struct Inner {
 
 static INNER: OnceLock<Inner> = OnceLock::new();
 
+/// 当前模式：`execute` 正常干活，`plan` 只分析不改文件不跑命令。
+static MODE: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn mode() -> &'static Mutex<String> {
+    MODE.get_or_init(|| Mutex::new("execute".to_string()))
+}
+
+/// 切换模式。`plan` 下模型被告知只做规划。
+pub fn set_mode(m: String) -> Result<String, String> {
+    let m = m.trim().to_lowercase();
+    if m != "execute" && m != "plan" {
+        return Err(format!("未知模式：{m}"));
+    }
+    *mode().lock().unwrap() = m.clone();
+    Ok(m)
+}
+
+/// 当前模式。
+pub fn current_mode() -> String {
+    mode().lock().unwrap().clone()
+}
+
 fn inner() -> &'static Inner {
     INNER.get_or_init(|| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -132,6 +154,7 @@ fn make_guard(bot_id: String) -> rpi_agent::hooks::BeforeToolCall {
 
 /// 把 Bot 自己的角色设定和工具说明拼成完整系统提示词。
 fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
+    let plan_only = current_mode() == "plan";
     let mut out = String::new();
     if !role.trim().is_empty() {
         out.push_str(role.trim());
@@ -149,6 +172,15 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
          工具返回的结果就是事实，按它回答。",
         workspace.display()
     ));
+
+    if plan_only {
+        out.push_str(
+            "\n\n## 当前是「只规划」模式\n\
+             用户现在只要计划，不要执行。你可以用 read 看文件来了解现状，\
+             但不要用 write / edit 改任何文件，也不要用 bash 跑会改变系统状态的命令。\n\
+             输出一份可执行的计划：分几步、每步做什么、需要用户决定什么。",
+        );
+    }
     out
 }
 

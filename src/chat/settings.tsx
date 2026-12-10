@@ -81,7 +81,11 @@ export function SettingsScreen(props: { onClose: () => void }) {
   const error = signal("");
 
   const modelName = Bridge.modelLabel();
-  const mcpServers = signal<McpServerInfo[]>(Mcp.servers());
+  const mcpServers = signal<McpServerInfo[]>([]);
+  // 每次进设置页重新读：MCP 连接是在建 harness 时才建立的，
+  // 启动时读一次会永远显示「未连接」。
+  const refreshMcp = () => mcpServers.set(Mcp.servers());
+  refreshMcp();
 
   const beginEdit = (b: BotProfile) => {
     editing.set(b);
