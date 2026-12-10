@@ -33,6 +33,7 @@ use tokio::runtime::Runtime;
 
 use crate::approval;
 use crate::bots;
+use crate::groups;
 use crate::bridge;
 use crate::mcp;
 
@@ -393,6 +394,47 @@ pub fn current_bot() -> String {
     inner().current.lock().unwrap().clone()
 }
 
+/// 当前群 id。空字符串表示在私聊里。
+static CURRENT_GROUP: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn current_group_cell() -> &'static Mutex<String> {
+    CURRENT_GROUP.get_or_init(|| Mutex::new(String::new()))
+}
+
+/// 进入一个群。返回群 id。
+pub fn select_group(id: String) -> Result<String, String> {
+    if id.is_empty() {
+        *current_group_cell().lock().unwrap() = String::new();
+        return Ok(String::new());
+    }
+    if groups::find(&id).is_none() {
+        return Err(format!("没有这个群：{id}"));
+    }
+    *current_group_cell().lock().unwrap() = id.clone();
+    Ok(id)
+}
+
+/// 当前群 id，空表示私聊。
+pub fn current_group() -> String {
+    current_group_cell().lock().unwrap().clone()
+}
+
+/// 取某个 Bot 的 harness（按 bot id，不受当前选中影响）。
+fn harness_for_bot(bot_id: &str) -> Result<Arc<AgentHarness>, String> {
+    let inner = inner();
+    if let Some(h) = inner.harnesses.lock().unwrap().get(bot_id) {
+        return Ok(h.clone());
+    }
+    let bot = bots::find(bot_id).ok_or_else(|| format!("没有这个 Bot：{bot_id}"))?;
+    let built = build_harness(&bot)?;
+    inner
+        .harnesses
+        .lock()
+        .unwrap()
+        .insert(bot.id.clone(), built.clone());
+    Ok(built)
+}
+
 /// 发一条用户消息，跑一轮。返回 run id。
 pub async fn send_prompt(text: String) -> Result<String, String> {
     let harness = harness_for_current()?;
@@ -410,6 +452,116 @@ pub async fn send_prompt(text: String) -> Result<String, String> {
         .map_err(|e| format!("运行失败：{e}"))?;
 
     Ok(result.run_id)
+}
+
+/// 在群里发一条消息：成员依次回应。
+///
+/// 每个 Bot 的输入里带上「用户说了什么」+「前面谁说了什么」，
+/// 这样后面的 Bot 能接着前面的说，而不是各说各的。
+pub async fn send_group_prompt(text: String) -> Result<String, String> {
+    let group_id = current_group();
+    if group_id.is_empty() {
+        return Err("当前不在群里".into());
+    }
+    let group = groups::find(&group_id).ok_or_else(|| format!("没有这个群：{group_id}"))?;
+    if group.bot_ids.is_empty() {
+        return Err("群里没有 Bot".into());
+    }
+
+    let inner = inner();
+    let session_id = group_id.clone();
+
+    // 一个订阅覆盖整轮群聊：每个 Bot 的事件都进同一个 channel，
+    // UI 靠 UiDelta.session_id 和 speaker 区分是谁在说。
+    let rx = inner.emitter.subscribe();
+    inner.runtime.handle().spawn(async move {
+        bridge::spawn_pump(rx, session_id);
+    });
+
+    // 已经说过的话，按发言顺序累积。
+    let mut transcript = String::new();
+    let mut last_run = String::new();
+
+    for (i, bot_id) in group.bot_ids.iter().enumerate() {
+        let Some(bot) = bots::find(bot_id) else {
+            continue;
+        };
+
+        // 告诉 UI 现在轮到谁。
+        bridge::push(bridge::UiDelta::speaker(&group_id, &bot.id, &bot.name, bot.color));
+
+        let prompt = if i == 0 {
+            format!("{text}\n\n（你在群聊「{}」里，成员有：{}。请从你的角色出发回应。）",
+                group.name,
+                group.bot_ids.iter()
+                    .filter_map(|id| bots::find(id).map(|b| b.name))
+                    .collect::<Vec<_>>()
+                    .join("、"))
+        } else {
+            format!(
+                "{text}\n\n（你在群聊「{}」里。前面已经有人说过话，接着往下说，\n\
+                 不要重复他们说过的话；如果你同意或要补充，直接说你的部分。）\n\n\
+                 --- 前面的发言 ---\n{transcript}",
+                group.name
+            )
+        };
+
+        let harness = match harness_for_bot(&bot.id) {
+            Ok(h) => h,
+            Err(e) => {
+                bridge::push(bridge::UiDelta::error(&group_id, format!("{}：{e}", bot.name)));
+                continue;
+            }
+        };
+
+        match harness.prompt_text(&prompt, Vec::new()).await {
+            Ok(result) => {
+                last_run = result.run_id;
+                // 从 harness 的会话里读回这一轮说了什么，拼进 transcript。
+                // 用固定前缀标注是谁说的，后面的 Bot 才知道。
+                transcript.push_str(&format!("【{}】\n{}\n\n", bot.name, bot_reply_text(&harness, &bot.name).await));
+            }
+            Err(e) => {
+                bridge::push(bridge::UiDelta::error(&group_id, format!("{}：{e}", bot.name)));
+            }
+        }
+    }
+
+    Ok(last_run)
+}
+
+/// 读回某个 harness 最后一条 assistant 消息的正文。
+async fn bot_reply_text(harness: &Arc<AgentHarness>, _bot_name: &str) -> String {
+    // 从会话里找最后一条 assistant 消息。
+    let Ok(entries) = harness.find_entries(&Default::default()).await else {
+        return String::new();
+    };
+    for e in entries.iter().rev() {
+        if let Some(msg) = entry_as_assistant_text(e) {
+            return msg;
+        }
+    }
+    String::new()
+}
+
+/// 把一条 entry 里的 assistant 文本取出来。
+fn entry_as_assistant_text(entry: &rpi_harness::session::types::Entry) -> Option<String> {
+    let json = serde_json::to_value(entry).ok()?;
+    let message = json.get("message")?;
+    if message.get("role")?.as_str()? != "assistant" {
+        return None;
+    }
+    let content = message.get("content")?.as_array()?;
+    let mut out = String::new();
+    for c in content {
+        if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(t);
+        }
+    }
+    Some(out)
 }
 
 /// 运行中插话。

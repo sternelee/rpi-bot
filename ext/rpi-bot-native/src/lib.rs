@@ -15,10 +15,12 @@ use nsh_core::prelude::*;
 pub mod approval;
 pub mod bots;
 pub mod bridge;
+pub mod groups;
 pub mod mcp;
 pub mod runtime;
 
 use approval::PendingApproval;
+use groups::Group;
 use mcp::McpServerInfo;
 use bots::BotProfile;
 use bridge::UiDelta;
@@ -33,7 +35,8 @@ fn native(registry: &mut Registry) {
         .module::<Bridge>()
         .module::<Bots>()
         .module::<Approvals>()
-        .module::<Mcp>();
+        .module::<Mcp>()
+        .module::<Groups>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -98,6 +101,21 @@ impl Bridge {
     pub fn mode() -> String {
         runtime::current_mode()
     }
+
+    /// 进入一个群。传空字符串回到私聊。
+    pub fn select_group(id: String) -> Result<String, String> {
+        runtime::select_group(id)
+    }
+
+    /// 当前群 id，空表示私聊。
+    pub fn current_group() -> String {
+        runtime::current_group()
+    }
+
+    /// 在群里发一条消息，成员依次回应。
+    pub async fn send_group(text: String) -> Result<String, String> {
+        runtime::send_group_prompt(text).await
+    }
 }
 
 /// Bot 档案管理：列表、新建、修改、删除。
@@ -156,6 +174,33 @@ impl Approvals {
     /// 清空全部待审批与已批准记录。换 Bot 或开新对话时调用。
     pub fn reset() {
         approval::reset_approved()
+    }
+}
+
+/// 群聊：一组 Bot 在同一个对话里分工。
+#[module]
+pub struct Groups;
+
+#[module]
+impl Groups {
+    /// 全部群。
+    pub fn list() -> Vec<Group> {
+        groups::load_all()
+    }
+
+    /// 新建一个群。
+    pub fn create(name: String, bot_ids: Vec<String>) -> Result<Group, String> {
+        groups::create(name, bot_ids)
+    }
+
+    /// 改一个群。
+    pub fn update(id: String, name: String, bot_ids: Vec<String>) -> Result<Group, String> {
+        groups::update(id, name, bot_ids)
+    }
+
+    /// 删一个群。
+    pub fn remove(id: String) -> Result<(), String> {
+        groups::delete(&id)
     }
 }
 

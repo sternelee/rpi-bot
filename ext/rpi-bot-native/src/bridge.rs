@@ -37,6 +37,8 @@ pub struct UiDelta {
     pub is_error: bool,
     /// 工具参数或结果的摘要，给 UI 显示。
     pub detail: String,
+    /// 群聊里这一条是谁说的（bot id）。私聊时为空。
+    pub speaker: String,
 }
 
 impl UiDelta {
@@ -48,6 +50,7 @@ impl UiDelta {
             call_id: String::new(),
             is_error: false,
             detail: String::new(),
+            speaker: String::new(),
         }
     }
 
@@ -59,6 +62,7 @@ impl UiDelta {
             call_id: String::new(),
             is_error: false,
             detail: String::new(),
+            speaker: String::new(),
         }
     }
 
@@ -75,6 +79,7 @@ impl UiDelta {
             call_id: call_id.into(),
             is_error: false,
             detail: detail.into(),
+            speaker: String::new(),
         }
     }
 
@@ -92,6 +97,7 @@ impl UiDelta {
             call_id: call_id.into(),
             is_error,
             detail: detail.into(),
+            speaker: String::new(),
         }
     }
 
@@ -103,10 +109,11 @@ impl UiDelta {
             call_id: String::new(),
             is_error: false,
             detail: String::new(),
+            speaker: String::new(),
         }
     }
 
-    fn error(session_id: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn error(session_id: &str, message: impl Into<String>) -> Self {
         Self {
             kind: "error".into(),
             session_id: session_id.into(),
@@ -114,6 +121,7 @@ impl UiDelta {
             call_id: String::new(),
             is_error: true,
             detail: String::new(),
+            speaker: String::new(),
         }
     }
 
@@ -133,6 +141,7 @@ impl UiDelta {
             call_id: id.into(),
             is_error: false,
             detail: format!("{reason}｜{detail}"),
+            speaker: String::new(),
         }
     }
 
@@ -145,7 +154,30 @@ impl UiDelta {
             call_id: String::new(),
             is_error: false,
             detail: format!("{input},{output},{tools}"),
+            speaker: String::new(),
         }
+    }
+
+    /// 群聊里轮到某个 Bot 发言。`text` = bot id，`call_id` = bot 名，
+    /// `detail` = 配色索引。
+    pub(crate) fn speaker(session_id: &str, bot_id: &str, bot_name: &str, color: u32) -> Self {
+        Self {
+            kind: "speaker".into(),
+            session_id: session_id.into(),
+            text: bot_id.into(),
+            call_id: bot_name.into(),
+            is_error: false,
+            detail: color.to_string(),
+            speaker: bot_id.into(),
+        }
+    }
+
+    /// 标上说话人（群聊用）。
+    fn with_speaker(mut self, speaker: &str) -> Self {
+        if !speaker.is_empty() {
+            self.speaker = speaker.to_string();
+        }
+        self
     }
 
     fn lagged(session_id: &str, dropped: u64) -> Self {
@@ -156,6 +188,7 @@ impl UiDelta {
             call_id: String::new(),
             is_error: false,
             detail: String::new(),
+            speaker: String::new(),
         }
     }
 }
@@ -194,13 +227,22 @@ pub(crate) fn spawn_pump(
     mut rx: tokio::sync::broadcast::Receiver<AgentEvent>,
     session_id: String,
 ) {
+    spawn_pump_for(rx, session_id, String::new())
+}
+
+/// 带说话人的 pump：群聊里每个 Bot 一个，事件都标上是谁。
+pub(crate) fn spawn_pump_for(
+    mut rx: tokio::sync::broadcast::Receiver<AgentEvent>,
+    session_id: String,
+    speaker: String,
+) {
     let tx = channel().clone();
     tokio::spawn(async move {
         loop {
             let ev = match rx.recv().await {
                 Ok(ev) => ev,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    let _ = tx.send(UiDelta::lagged(&session_id, n));
+                    let _ = tx.send(UiDelta::lagged(&session_id, n).with_speaker(&speaker));
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -212,10 +254,10 @@ pub(crate) fn spawn_pump(
                     ..
                 } => {
                     if let Some(t) = delta_text(&assistant_message_event) {
-                        let _ = tx.send(UiDelta::text(&session_id, t));
+                        let _ = tx.send(UiDelta::text(&session_id, t).with_speaker(&speaker));
                     }
                     if let Some(t) = delta_thinking(&assistant_message_event) {
-                        let _ = tx.send(UiDelta::thinking(&session_id, t));
+                        let _ = tx.send(UiDelta::thinking(&session_id, t).with_speaker(&speaker));
                     }
                 }
                 AgentEvent::ToolExecutionStart {
@@ -239,13 +281,10 @@ pub(crate) fn spawn_pump(
                     is_error,
                 } => {
                     let detail = summarize_result(&result);
-                    let _ = tx.send(UiDelta::tool_end(
-                        &session_id,
-                        tool_name,
-                        tool_call_id,
-                        is_error,
-                        detail,
-                    ));
+                    let _ = tx.send(
+                        UiDelta::tool_end(&session_id, tool_name, tool_call_id, is_error, detail)
+                            .with_speaker(&speaker),
+                    );
                 }
                 AgentEvent::RetryScheduled { error, attempt, .. } => {
                     let _ = tx.send(UiDelta::error(
@@ -257,17 +296,14 @@ pub(crate) fn spawn_pump(
                     // 从 assistant message 里取这一轮的 token 用量。
                     if let rpi_agent::AgentMessage::Assistant(a) = &message {
                         let u = &a.usage;
-                        let _ = tx.send(UiDelta::usage(
-                            &session_id,
-                            1,
-                            u.input as u64,
-                            u.output as u64,
-                            0,
-                        ));
+                        let _ = tx.send(
+                            UiDelta::usage(&session_id, 1, u.input as u64, u.output as u64, 0)
+                                .with_speaker(&speaker),
+                        );
                     }
                 }
                 AgentEvent::AgentEnd { .. } => {
-                    let _ = tx.send(UiDelta::turn_done(&session_id));
+                    let _ = tx.send(UiDelta::turn_done(&session_id).with_speaker(&speaker));
                     break;
                 }
                 _ => {}

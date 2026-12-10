@@ -19,7 +19,7 @@ import {
 } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Approvals, Bots, Bridge, type BotProfile, type UiDelta } from "rpi-bot-native";
+import { Approvals, Bots, Bridge, Groups, type BotProfile, type Group, type UiDelta } from "rpi-bot-native";
 import { BotAvatar, BotRow } from "./src/chat/avatar";
 import { Glyph } from "./src/chat/glyphs";
 import {
@@ -51,6 +51,8 @@ interface ToolItem {
 interface Message {
   id: string;
   role: "user" | "assistant";
+  /** 群聊里这条是谁说的（bot id）。私聊为空。 */
+  speaker?: string;
   text: string;
   thinking: string;
   thinkingOpen: boolean;
@@ -88,6 +90,25 @@ function App() {
 
   const botList = signal<BotProfile[]>(Bots.list());
   const currentBot = signal(Bridge.currentBot());
+  const groupList = signal<Group[]>(Groups.list());
+  const groups = (): Group[] => groupList();
+
+  /** 侧边栏列表：群和单聊合成一个数组，用单个 Each 渲染。 */
+  type Row =
+    | { kind: "header"; id: string; label: string }
+    | { kind: "group"; id: string; group: Group }
+    | { kind: "bot"; id: string; bot: BotProfile };
+
+  const sidebarRows = (): Row[] => {
+    const out: Row[] = [];
+    const gs = groups();
+    if (gs.length > 0 && filter() !== "recent") {
+      for (const g of gs) out.push({ kind: "group", id: `g-${g.id}`, group: g });
+    }
+    for (const b of filteredBots()) out.push({ kind: "bot", id: `b-${b.id}`, bot: b });
+    return out;
+  };
+  const currentGroup = signal(Bridge.currentGroup());
   const histories = signal<Histories>({});
   const draft = signal("");
   const modelName = signal(Bridge.modelLabel());
@@ -118,6 +139,7 @@ function App() {
   const liveThinkingSeconds = signal<number | null>(null);
   const liveTools = signal<ToolItem[]>([]);
   const liveApprovals = signal<ApprovalItem[]>([]);
+  const liveSpeaker = signal("");
 
   let pendingText = "";
   let pendingThinking = "";
@@ -136,30 +158,38 @@ function App() {
     }
   };
 
-  /** 当前 Bot 的消息列表。 */
-  const messages = (): Message[] => histories()[currentBot()] ?? [];
+  /** 当前会话的 key：在群里是群 id，私聊是 bot id。 */
+  const sessionKey = () => currentGroup() || currentBot();
+
+  /** 当前会话的消息列表。 */
+  const messages = (): Message[] => histories()[sessionKey()] ?? [];
 
   const setMessages = (list: Message[]) => {
-    histories.set({ ...histories(), [currentBot()]: list });
+    histories.set({ ...histories(), [sessionKey()]: list });
   };
+
+  const inGroup = () => currentGroup() !== "";
+  const groupOf = (id: string): Group | undefined => groupList().find((g) => g.id === id);
 
   const botOf = (id: string): BotProfile | undefined => botList().find((b) => b.id === id);
 
   /** 把 live 状态冻结成一条已完成的消息。 */
-  const freeze = (status: Message["status"], error?: string) => {
-    const id = liveId();
-    if (!id) return;
+  /** 把当前 live 内容冻结成一条消息。`speaker` 是群聊里的说话人。 */
+  const freezeAs = (status: Message["status"], error: string | undefined, speaker: string) => {
     const text = liveText() + pendingText;
     const thinking = liveThinking() + pendingThinking;
     pendingText = "";
     pendingThinking = "";
+    if (!text && !thinking && !error) return;
+
     const seconds =
       liveThinkingSeconds() ??
       (thinking ? Math.max(1, Math.round((Date.now() - thinkStartedAt) / 1000)) : null);
 
     const final: Message = {
-      id,
+      id: liveId() || nextId(),
       role: "assistant",
+      speaker: speaker || undefined,
       text,
       thinking,
       thinkingOpen: false,
@@ -173,14 +203,27 @@ function App() {
     };
 
     const list = messages();
-    const exists = list.some((m) => m.id === id);
+    const id = liveId();
+    const exists = id !== null && list.some((m) => m.id === id);
     setMessages(exists ? list.map((m) => (m.id === id ? final : m)) : [...list, final]);
-    liveId.set(null);
+
     liveText.set("");
     liveThinking.set("");
     liveTools.set([]);
     liveApprovals.set([]);
     liveThinkingSeconds.set(null);
+  };
+
+  /** 群聊里换人说话时，把上一个人的内容落成一条消息。 */
+  const freezeSpeaker = (speaker: string, status: Message["status"]) => {
+    freezeAs(status, undefined, speaker);
+  };
+
+  /** 整轮结束：冻结最后一个人，清 live 状态。 */
+  const freeze = (status: Message["status"], error?: string) => {
+    freezeAs(status, error, liveSpeaker());
+    liveId.set(null);
+    liveSpeaker.set("");
     running.set(false);
     if (runStartedAt > 0) {
       usage.update((u) => ({ ...u, ms: Date.now() - runStartedAt }));
@@ -191,6 +234,14 @@ function App() {
   const apply = (deltas: UiDelta[]) => {
     for (const d of deltas) {
       if (d.kind === "text") {
+        // 群聊里换人说话时，先把上一个人的内容冻结成一条消息。
+        const who = d.speaker || "";
+        if (who && who !== liveSpeaker()) {
+          if (liveSpeaker() && (liveText() || pendingText)) {
+            freezeSpeaker(liveSpeaker(), "done");
+          }
+          liveSpeaker.set(who);
+        }
         pendingText += d.text;
         flush();
       } else if (d.kind === "thinking") {
@@ -216,6 +267,9 @@ function App() {
               : t,
           ),
         );
+      } else if (d.kind === "speaker") {
+        // 群聊里轮到某个 Bot 发言：把当前 live 消息的说话人切过去。
+        liveSpeaker.set(d.text);
       } else if (d.kind === "approval") {
         // detail 是「原因｜命令」，拆开显示。
         const sep = d.detail.indexOf("｜");
@@ -293,7 +347,8 @@ function App() {
     void pump();
 
     try {
-      await Bridge.send(body);
+      if (inGroup()) await Bridge.sendGroup(body);
+      else await Bridge.send(body);
     } catch (e) {
       if (liveId()) freeze("error", String(e));
       else running.set(false);
@@ -330,8 +385,18 @@ function App() {
 
   const switchBot = (id: string) => {
     if (running()) return;
+    Bridge.selectGroup("");
     Bridge.selectBot(id);
+    currentGroup.set("");
     currentBot.set(id);
+    drawer.set(false);
+    following.set(true);
+  };
+
+  const switchGroup = (id: string) => {
+    if (running()) return;
+    Bridge.selectGroup(id);
+    currentGroup.set(id);
     drawer.set(false);
     following.set(true);
   };
@@ -353,6 +418,7 @@ function App() {
       {
         id,
         role: "assistant",
+        speaker: liveSpeaker() || undefined,
         text: liveText(),
         thinking: liveThinking(),
         thinkingOpen: liveThinkingOpen(),
@@ -384,7 +450,9 @@ function App() {
     if (m().role === "user") return <UserBubble text={m().text} />;
 
     const live = m().status === "streaming";
-    const bot = botOf(currentBot());
+    // 群聊里按 speaker 取 Bot；私聊用当前 Bot。
+    const speakerId = m().speaker;
+    const bot = speakerId ? botOf(speakerId) : botOf(currentBot());
 
     return (
       <View style={{ paddingHorizontal: 16, paddingTop: 8, paddingBottom: 4, gap: 10 }}>
@@ -491,12 +559,19 @@ function App() {
   const emptyState = () => (
     <View style={{ ...column(), flex: 1, justifyContent: "center", paddingHorizontal: 20, paddingVertical: 24, gap: 20 }}>
       <View style={{ alignItems: "center", gap: 10 }}>
-        <BotAvatar color={botOf(currentBot())?.color ?? 0} size={56} />
+        <BotAvatar
+          color={inGroup() ? (groupOf(currentGroup())?.color ?? 0) : (botOf(currentBot())?.color ?? 0)}
+          size={56}
+        />
         <Text style={{ fontSize: 21, fontWeight: "600", color: token("foreground") }}>
-          {botOf(currentBot())?.name ?? "有什么可以帮你？"}
+          {inGroup()
+            ? (groupOf(currentGroup())?.name ?? "群聊")
+            : (botOf(currentBot())?.name ?? "有什么可以帮你？")}
         </Text>
         <Text style={{ fontSize: 14, lineHeight: 20, color: token("muted-foreground"), textAlign: "center" }}>
-          {botOf(currentBot())?.subtitle ?? "本地运行的 rpi agent"}
+          {inGroup()
+            ? `成员：${groupOf(currentGroup())?.botIds.map((id) => botOf(id)?.name ?? id).join("、") ?? ""}`
+            : (botOf(currentBot())?.subtitle ?? "本地运行的 rpi agent")}
         </Text>
       </View>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
@@ -609,26 +684,39 @@ function App() {
         />
       </View>
 
-      {/* Bot 列表 */}
       <Scroll style={{ flex: 1 }} contentClass="px-2 pb-2">
-        <Each of={filteredBots()} key={(b) => b.id}>
-          {(item) => {
-            const b = item();
-            return (
-              <BotRow
-                name={b.name}
-                subtitle={
-                  b.id === currentBot() && pendingCount() > 0
-                    ? "等你处理"
-                    : b.subtitle
-                }
-                color={b.color}
-                selected={b.id === currentBot()}
-                onPress={() => switchBot(b.id)}
-              />
-            );
-          }}
-        </Each>
+        <View>
+          <Each of={groups()} key={(g) => "g" + g.id}>
+            {(item) => {
+              const g = item();
+              return (
+                <BotRow
+                  name={g.name}
+                  subtitle={g.botIds.map((id) => botOf(id)?.name ?? id).join("、")}
+                  color={g.color}
+                  selected={g.id === currentGroup()}
+                  onPress={() => switchGroup(g.id)}
+                />
+              );
+            }}
+          </Each>
+          <Each of={filteredBots()} key={(b) => "b" + b.id}>
+            {(item) => {
+              const b = item();
+              return (
+                <BotRow
+                  name={b.name}
+                  subtitle={
+                    b.id === currentBot() && pendingCount() > 0 ? "等你处理" : b.subtitle
+                  }
+                  color={b.color}
+                  selected={!inGroup() && b.id === currentBot()}
+                  onPress={() => switchBot(b.id)}
+                />
+              );
+            }}
+          </Each>
+        </View>
       </Scroll>
 
       {/* 底部设置 */}
@@ -706,10 +794,16 @@ function App() {
         </If>
         <View style={{ flex: 1, gap: 1 }}>
           <Text style={{ fontSize: 15.5, fontWeight: "600", color: token("foreground") }}>
-            {botOf(currentBot())?.name ?? "rpi-bot"}
+            {inGroup()
+              ? (groupOf(currentGroup())?.name ?? "群聊")
+              : (botOf(currentBot())?.name ?? "rpi-bot")}
           </Text>
           <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
-            {botOf(currentBot())?.subtitle ?? modelName()}
+            {inGroup()
+              ? (groupOf(currentGroup())?.botIds
+                  .map((id) => botOf(id)?.name ?? id)
+                  .join("、") ?? "")
+              : (botOf(currentBot())?.subtitle ?? modelName())}
           </Text>
         </View>
         <View
@@ -816,7 +910,7 @@ function App() {
             onChange={({ value }) => draft.set(value)}
             multiline
             submitBehavior="newline"
-            placeholder={running() ? "运行中，可插话…" : `给 ${botOf(currentBot())?.name ?? "Bot"} 发消息`}
+            placeholder={running() ? "运行中，可插话…" : inGroup() ? `在「${groupOf(currentGroup())?.name ?? "群聊"}」里说点什么` : `给 ${botOf(currentBot())?.name ?? "Bot"} 发消息`}
             onContentSizeChange={({ size }) => inputHeight.set(Math.min(100, Math.max(20, size.height)))}
             style={{
               placeholderColor: token("muted-foreground"),

@@ -101,3 +101,29 @@ test("MCP：外部 server 的工具可被调用", async () => {
   expect(fresh).toContain("mcp__fs__");
   expect(fresh).toContain("mcp-test-content");
 }, 180000);
+
+test("群聊：Rust 侧多 Bot 依次回应", async () => {
+  // 侧边栏的 Scroll 在 headless 里不产出文本节点（nsh 的限制），
+  // 没法从 UI 点进群。这里直接验证群聊引擎本身：
+  // 进群 → 发一条 → 三个 Bot 依次说话。
+  const { Bridge, Groups } = await import("rpi-bot-native");
+
+  const groups = Groups.list();
+  console.log("=== GROUPS ===", JSON.stringify(groups.map((g) => g.name)));
+  expect(groups.length).toBeGreaterThan(0);
+
+  const studio = groups.find((g) => g.id === "studio");
+  expect(studio).toBeTruthy();
+  expect(studio!.botIds.length).toBe(3);
+
+  Bridge.selectGroup("studio");
+  expect(Bridge.currentGroup()).toBe("studio");
+
+  // 发一条，等三个 Bot 都说完（sendGroup 是 Promise，等它 resolve）
+  const run = await Bridge.sendGroup("用一句话说说你能帮上什么忙。");
+  console.log("=== GROUP run ===", run);
+
+  // 回到私聊
+  Bridge.selectGroup("");
+  expect(Bridge.currentGroup()).toBe("");
+}, 240000);
