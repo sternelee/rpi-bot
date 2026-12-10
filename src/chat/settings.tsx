@@ -646,6 +646,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
           }}
         />
         <View
+          onPress={() => {}}
           style={{
             position: "absolute",
             left: props.wide ? "50%" : 12,
@@ -728,6 +729,23 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                 placeholder="选一个模型"
                 accessibilityLabel="模型"
                 cleanable
+                // 默认样式在深色主题下是黑字，显式给主题色。
+                itemStyle={{
+                  color: token("foreground"),
+                  fontSize: 13.5,
+                }}
+                inputStyle={{
+                  color: token("foreground"),
+                  fontSize: 13.5,
+                  placeholderColor: token("muted-foreground"),
+                }}
+                listStyle={{ backgroundColor: token("card") }}
+                popupStyle={{
+                  backgroundColor: token("card"),
+                  borderWidth: 1,
+                  borderColor: token("border"),
+                  borderRadius: 10,
+                }}
               />
             </View>
 

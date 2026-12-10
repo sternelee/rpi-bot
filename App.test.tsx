@@ -4,8 +4,9 @@ import { expect, open, test } from "nsh/test";
 test("空状态：Bot 名 + 建议卡", async () => {
   const app = await open("./App.tsx");
   const texts = app.texts();
-  expect(texts).toContain("研究员");
-  expect(texts).toContain("把好奇变成答案");
+  // 默认 Bot 现在是 Pi（主助手）
+  expect(texts).toContain("Pi");
+  expect(texts).toContain("你的主助手，管全局");
   expect(texts).toContain("查一下最新资料");
   expect(texts).toContain("Deepseek Flash");
 });
@@ -51,7 +52,12 @@ async function cleanupLeftovers() {
 }
 
 async function ask(app: any, prompt: string, ms = 120000) {
-  await app.type("给 研究员 发消息", prompt);
+  // 默认 Bot 现在是 Pi。测试不依赖默认值：先看 UI 上是谁，
+  // 用那个 Bot 的占位符发消息（Bridge.selectBot 改的是 Rust 侧，
+  // UI 的 currentBot signal 不会跟着变）。
+  const initial = app.texts();
+  const who = initial.includes("Pi") ? "Pi" : "研究员";
+  await app.type(`给 ${who} 发消息`, prompt);
   await app.press("发送");
 
   // 「插话」按钮只在运行中出现；它消失 = 这一轮结束。
@@ -71,6 +77,7 @@ async function ask(app: any, prompt: string, ms = 120000) {
   // 助手输出 = 屏幕上除了固定 chrome（Bot 名/副标题/模型名/按钮）和
   // 我们自己发的 prompt 之外的所有文本。这样不会把 prompt 当成回复。
   const chrome = new Set([
+    "Pi", "你的主助手，管全局",
     "研究员", "把好奇变成答案", "Deepseek Flash",
     "发送", "插话", "停止", "生成中", "生成中 · 可插话或停止",
   ]);
@@ -569,3 +576,26 @@ test("群聊任务：按 Bot 归属", async () => {
   Bots.remove(b1.id);
   Bots.remove(b2.id);
 }, 240000);
+
+test("Pi 主 Bot：默认存在且排第一", async () => {
+  const { Bots } = await import("rpi-bot-native");
+
+  const list = Bots.list();
+  console.log("=== BOTS ===", JSON.stringify(list.map((b) => b.id)));
+
+  // Pi 存在
+  const pi = list.find((b) => b.id === "pi");
+  expect(pi).toBeTruthy();
+  expect(pi!.name).toBe("Pi");
+
+  // 排第一
+  expect(list[0].id).toBe("pi");
+
+  // 它的提示词讲的是「带团队」而不是具体专业
+  expect(pi!.systemPrompt).toContain("主助手");
+  expect(pi!.subtitle).toBeTruthy();
+
+  // 老版本升级上来的：其余 4 个角色还在
+  expect(list.some((b) => b.id === "researcher")).toBe(true);
+  expect(list.some((b) => b.id === "coder")).toBe(true);
+}, 60000);
