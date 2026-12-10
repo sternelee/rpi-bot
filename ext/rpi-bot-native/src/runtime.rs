@@ -49,6 +49,24 @@ struct Inner {
 
 static INNER: OnceLock<Inner> = OnceLock::new();
 
+/// 每个 Bot 最近一次的原始指令。批准后用它续跑，模型才知道要接着做什么。
+static LAST_PROMPT: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn last_prompts() -> &'static Mutex<HashMap<String, String>> {
+    LAST_PROMPT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_prompt(bot_id: &str, text: &str) {
+    last_prompts()
+        .lock()
+        .unwrap()
+        .insert(bot_id.to_string(), text.to_string());
+}
+
+fn recall_prompt(bot_id: &str) -> Option<String> {
+    last_prompts().lock().unwrap().get(bot_id).cloned()
+}
+
 /// 当前模式：`execute` 正常干活，`plan` 只分析不改文件不跑命令。
 static MODE: OnceLock<Mutex<String>> = OnceLock::new();
 
@@ -448,9 +466,12 @@ pub async fn send_prompt(text: String) -> Result<String, String> {
     let inner = inner();
     let session_id = current_bot();
 
+    remember_prompt(&session_id, &text);
+
     let rx = inner.emitter.subscribe();
+    let sid = session_id.clone();
     inner.runtime.handle().spawn(async move {
-        bridge::spawn_pump(rx, session_id);
+        bridge::spawn_pump(rx, sid);
     });
 
     let result = harness
@@ -498,6 +519,8 @@ pub async fn send_group_prompt(text: String) -> Result<String, String> {
 
         // 告诉 UI 现在轮到谁。
         bridge::push(bridge::UiDelta::speaker(&group_id, &bot.id, &bot.name, bot.color));
+        // 记下这个 Bot 这轮要做什么，批准后靠它续跑。
+        remember_prompt(&bot.id, &text);
 
         let prompt = if i == 0 {
             format!("{text}\n\n（你在群聊「{}」里，成员有：{}。请从你的角色出发回应。）",
@@ -583,6 +606,56 @@ fn entry_as_assistant_text(entry: &rpi_harness::session::types::Entry) -> Option
         }
     }
     Some(out)
+}
+
+/// 批准一条审批，然后让那个 Bot 接着跑。
+///
+/// 模型被 block 后那一轮已经结束了，它不知道要重做什么。所以这里：
+///   1. 把指纹记进白名单（`approve` 做的）
+///   2. 给那个 Bot 发一条「已批准，继续」的消息，带上原始指令
+///   3. 它重新调用同一个工具时，`is_approved` 命中，直接放行
+pub async fn approve_and_resume(id: String) -> Result<(), String> {
+    let item = approval::approve(&id)?;
+    let harness = harness_for_bot(&item.bot_id)?;
+
+    // 原始指令：模型需要它才知道该接着做什么。
+    let original = recall_prompt(&item.bot_id).unwrap_or_default();
+
+    let resume = format!(
+        "用户已经批准你执行这条命令（{}）：\n\n{}\n\n\
+         现在直接重新调用同一个工具执行它，不要再说「在等确认」。\n\
+         执行完把结果告诉用户。",
+        item.reason, item.detail
+    );
+
+    let prompt = if original.is_empty() {
+        resume
+    } else {
+        format!("（你原本在做：{original}）\n\n{resume}")
+    };
+
+    // 事件要挂回原来的会话：群里是群 id，私聊是 bot id。
+    let session = current_group();
+    let session = if session.is_empty() { item.bot_id.clone() } else { session };
+    bridge::push(bridge::UiDelta::speaker(
+        &session,
+        &item.bot_id,
+        &item.bot_name,
+        0,
+    ));
+
+    let rx = inner().emitter.subscribe();
+    let sid = session.clone();
+    inner().runtime.handle().spawn(async move {
+        bridge::spawn_pump(rx, sid);
+    });
+
+    harness
+        .prompt_text(&prompt, Vec::new())
+        .await
+        .map_err(|e| format!("续跑失败：{e}"))?;
+
+    Ok(())
 }
 
 /// 运行中插话。

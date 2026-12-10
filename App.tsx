@@ -505,15 +505,38 @@ function App() {
                   botName={inGroup() ? a().botName : undefined}
                   botColor={botOf(a().botId)?.color ?? 0}
                   onApprove={() => {
-                    Approvals.approve(a().id);
+                    // 先把卡片摘掉，再让 Bot 续跑（续跑会推新的流式事件）。
+                    const id = a().id;
                     setMessages(
                       messages().map((x) =>
                         x.id === m().id
-                          ? { ...x, approvals: x.approvals.filter((y) => y.id !== a().id) }
+                          ? { ...x, approvals: x.approvals.filter((y) => y.id !== id) }
                           : x,
                       ),
                     );
-                    liveApprovals.set(liveApprovals().filter((y) => y.id !== a().id));
+                    liveApprovals.set(liveApprovals().filter((y) => y.id !== id));
+                    // 批准后自动重试：Rust 侧给那个 Bot 发「已批准，继续」。
+                    running.set(true);
+                    void pump();
+                    Approvals.approve(id)
+                      .catch((e) => {
+                        setMessages([
+                          ...messages(),
+                          {
+                            id: nextId(),
+                            role: "assistant",
+                            text: "",
+                            thinking: "",
+                            thinkingOpen: false,
+                            thinkingSeconds: null,
+                            tools: [],
+                            approvals: [],
+                            status: "error",
+                            error: `续跑失败：${e}`,
+                          },
+                        ]);
+                      })
+                      .finally(() => running.set(false));
                   }}
                   onDeny={() => {
                     Approvals.deny(a().id);

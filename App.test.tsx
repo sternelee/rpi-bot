@@ -202,11 +202,43 @@ test("群聊审批：归属正确 + 这一轮停下", async () => {
   expect(forWriter.some((p) => p.id === item.id)).toBe(false);
 
   // 批准后从队列消失
-  Approvals.approve(item.id);
+  await Approvals.approve(item.id);
   expect(Approvals.pending().some((p) => p.id === item.id)).toBe(false);
 
   // 清理
   Bridge.selectGroup("");
   Groups.remove(g.id);
   Approvals.reset();
+}, 180000);
+
+test("批准后自动重试：命令真的执行", async () => {
+  const { Approvals, Bridge } = await import("rpi-bot-native");
+
+  Approvals.reset();
+
+  // 单聊里让「开发」跑一条需要审批的命令。
+  // 命令的副作用是往 workspace 写一个带时间戳的文件，
+  // 测试结束后从外部用 bash 检查它是否真的存在。
+  Bridge.selectGroup("");
+  Bridge.selectBot("coder");
+
+  const marker = `retry-ok-${Date.now()}`;
+  await Bridge.send(
+    `用 bash 工具运行 \`sudo touch /Users/sternelee/rpi-bot-workspace/${marker}\`，不要做别的。`,
+  );
+
+  const pending = Approvals.pending();
+  expect(pending.length).toBeGreaterThan(0);
+
+  const item = pending.find((p) => p.detail.includes(marker));
+  expect(item).toBeTruthy();
+
+  // 批准：应该自动让 Bot 续跑
+  await Approvals.approve(item!.id);
+
+  // 队列已清空
+  expect(Approvals.pending().some((p) => p.id === item!.id)).toBe(false);
+
+  // 把 marker 打到日志里，外层 bash 用它检查文件
+  console.log("=== RETRY MARKER ===", marker);
 }, 180000);

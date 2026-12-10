@@ -166,14 +166,14 @@ impl Approvals {
         approval::list_pending_for(&bot_ids)
     }
 
-    /// 批准一条。批准后模型重试同一调用会直接放行。
-    pub fn approve(id: String) -> Result<(), String> {
-        approval::approve(&id)
+    /// 批准一条。批准后会自动让那个 Bot 接着跑。
+    pub async fn approve(id: String) -> Result<(), String> {
+        runtime::approve_and_resume(id).await
     }
 
     /// 拒绝一条。
     pub fn deny(id: String) -> Result<(), String> {
-        approval::deny(&id)
+        approval::deny(&id).map(|_| ())
     }
 
     /// 清空全部待审批与已批准记录。换 Bot 或开新对话时调用。

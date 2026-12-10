@@ -214,27 +214,28 @@ pub fn list_pending_for(bot_ids: &[String]) -> Vec<PendingApproval> {
         .collect()
 }
 
-/// 批准一条：记进白名单并从队列移除。
-pub fn approve(id: &str) -> Result<(), String> {
-    let mut q = pending().lock().unwrap();
-    let pos = q
-        .iter()
-        .position(|p| p.id == id)
-        .ok_or_else(|| format!("没有这条待审批：{id}"))?;
-    q.remove(pos);
+/// 批准一条：记进白名单并从队列移除。返回被批准的那条，调用方靠它决定怎么续跑。
+pub fn approve(id: &str) -> Result<PendingApproval, String> {
+    let item = {
+        let mut q = pending().lock().unwrap();
+        let pos = q
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| format!("没有这条待审批：{id}"))?;
+        q.remove(pos)
+    };
     approved().lock().unwrap().insert(id.to_string());
-    Ok(())
+    Ok(item)
 }
 
-/// 拒绝一条：只从队列移除，不记白名单。
-pub fn deny(id: &str) -> Result<(), String> {
+/// 拒绝一条：只从队列移除，不记白名单。返回被拒绝的那条。
+pub fn deny(id: &str) -> Result<PendingApproval, String> {
     let mut q = pending().lock().unwrap();
     let pos = q
         .iter()
         .position(|p| p.id == id)
         .ok_or_else(|| format!("没有这条待审批：{id}"))?;
-    q.remove(pos);
-    Ok(())
+    Ok(q.remove(pos))
 }
 
 /// 清空白名单。换 Bot 或开新对话时调用，避免旧授权带到新上下文。
