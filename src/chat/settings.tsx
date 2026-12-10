@@ -1,7 +1,7 @@
 // 设置页：模型、Bot 管理、关于。对齐 pibot.space 的分区式设置。
 import { Scroll, signal, Text, token, View } from "nsh";
 import { Input } from "nsh/base";
-import { Bots, Bridge, Mcp, Models, type BotProfile, type McpServerInfo, type ModelOption } from "rpi-bot-native";
+import { Bots, Bridge, Mcp, Memories, Models, type BotProfile, type McpServerInfo, type MemoryItem, type ModelOption } from "rpi-bot-native";
 import { botColor, BotAvatar } from "./avatar";
 import { Glyph } from "./glyphs";
 
@@ -83,6 +83,9 @@ export function SettingsScreen(props: { onClose: () => void }) {
   const draftColor = signal(0);
   const draftModel = signal("");
   const allModels = signal<ModelOption[]>(Models.list());
+  const memories = signal<MemoryItem[]>(Memories.list());
+  const editingMemory = signal<string | null>(null);
+  const draftMemory = signal("");
   const error = signal("");
 
   const modelName = Bridge.modelLabel();
@@ -260,6 +263,152 @@ export function SettingsScreen(props: { onClose: () => void }) {
           <Row title="工作目录" note="Bot 只能在这里读写文件和跑命令" value={Bridge.workspace()} />
           <Divider />
           <Row title="可用工具" value="read · write · edit · bash" />
+        </Group>
+
+        {/* 记忆 */}
+        <Group title="记忆">
+          <If
+            when={memories().length > 0}
+            else={<Row title="还没有记忆" note="Bot 会在对话中记下要紧的事" />}
+          >
+            <Each of={memories()} key={(m) => m.id}>
+              {(item) => {
+                const m = item();
+                const editing = editingMemory() === m.id;
+                const scopeLabel =
+                  m.scope === "user" ? "用户" : m.scope === "bot" ? "Bot" : "项目";
+                return (
+                  <View>
+                    <View
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 10,
+                        gap: 6,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <View
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: 8,
+                            backgroundColor: token("muted"),
+                          }}
+                        >
+                          <Text style={{ fontSize: 10.5, color: token("muted-foreground") }}>
+                            {scopeLabel}
+                          </Text>
+                        </View>
+                        <Text
+                          style={{
+                            flex: 1,
+                            fontSize: 11,
+                            color: token("muted-foreground"),
+                          }}
+                        >
+                          {m.owner || "—"}
+                        </Text>
+                        <View
+                          onPress={() => {
+                            editingMemory.set(editing ? null : m.id);
+                            draftMemory.set(m.text);
+                          }}
+                          role="button"
+                          accessibilityLabel="编辑记忆"
+                          style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center" }}
+                        >
+                          <Glyph name="caret-down" size={12} tint={token("muted-foreground")} />
+                        </View>
+                        <View
+                          onPress={() => {
+                            Memories.remove(m.id);
+                            memories.set(Memories.list());
+                          }}
+                          role="button"
+                          accessibilityLabel="删除记忆"
+                          style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center" }}
+                        >
+                          <Glyph name="close" size={12} tint={token("destructive")} />
+                        </View>
+                      </View>
+
+                      <If
+                        when={editing}
+                        else={
+                          <Text style={{ fontSize: 13.5, lineHeight: 19, color: token("foreground") }}>
+                            {m.text}
+                          </Text>
+                        }
+                      >
+                        <View style={{ gap: 6 }}>
+                          <Input
+                            value={draftMemory()}
+                            onChange={({ value }) => draftMemory.set(value)}
+                            multiline
+                            style={{
+                              height: 60,
+                              fontSize: 13.5,
+                              lineHeight: 19,
+                              color: token("foreground"),
+                              paddingHorizontal: 9,
+                              paddingVertical: 7,
+                              borderRadius: 8,
+                              backgroundColor: token("muted"),
+                            }}
+                          />
+                          <View style={{ flexDirection: "row", gap: 6, justifyContent: "flex-end" }}>
+                            <View
+                              onPress={() => editingMemory.set(null)}
+                              role="button"
+                              accessibilityLabel="取消编辑"
+                              style={{
+                                height: 28,
+                                paddingHorizontal: 12,
+                                borderRadius: 14,
+                                alignItems: "center",
+                                justifyContent: "center",
+                                backgroundColor: token("muted"),
+                              }}
+                            >
+                              <Text style={{ fontSize: 12, color: token("foreground") }}>取消</Text>
+                            </View>
+                            <View
+                              onPress={() => {
+                                Memories.update(m.id, draftMemory());
+                                memories.set(Memories.list());
+                                editingMemory.set(null);
+                              }}
+                              role="button"
+                              accessibilityLabel="保存记忆"
+                              style={{
+                                height: 28,
+                                paddingHorizontal: 14,
+                                borderRadius: 14,
+                                alignItems: "center",
+                                justifyContent: "center",
+                                backgroundColor: token("primary"),
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 12,
+                                  fontWeight: "600",
+                                  color: token("primary-foreground"),
+                                }}
+                              >
+                                保存
+                              </Text>
+                            </View>
+                          </View>
+                        </View>
+                      </If>
+                    </View>
+                    <Divider />
+                  </View>
+                );
+              }}
+            </Each>
+          </If>
         </Group>
 
         {/* MCP */}

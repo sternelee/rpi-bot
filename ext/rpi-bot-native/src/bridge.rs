@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 pub struct UiDelta {
     /// `text` | `thinking` | `toolStart` | `toolEnd` | `turnDone` | `error`
     /// | `lagged` | `approval` | `usage` | `speaker` | `tasks` | `changes`
+    /// | `memory`
     pub kind: String,
     /// 产生这条增量的会话。
     pub session_id: String,
@@ -370,6 +371,20 @@ pub(crate) fn push_changes(session_id: &str, list: &[crate::changes::FileChange]
     let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
     let _ = channel().send(UiDelta {
         kind: "changes".into(),
+        session_id: session_id.into(),
+        text: String::new(),
+        call_id: String::new(),
+        is_error: false,
+        detail: json,
+        speaker: String::new(),
+    });
+}
+
+/// 把记忆列表推给 UI。`detail` 是 JSON 数组。
+pub(crate) fn push_memory(session_id: &str, list: &[crate::memory::MemoryItem]) {
+    let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
+    let _ = channel().send(UiDelta {
+        kind: "memory".into(),
         session_id: session_id.into(),
         text: String::new(),
         call_id: String::new(),

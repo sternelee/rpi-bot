@@ -18,6 +18,7 @@ pub mod bridge;
 pub mod changes;
 pub mod groups;
 pub mod mcp;
+pub mod memory;
 pub mod models;
 pub mod runtime;
 pub mod tasks;
@@ -26,6 +27,7 @@ use approval::PendingApproval;
 use groups::Group;
 use mcp::McpServerInfo;
 use changes::FileChange;
+use memory::MemoryItem;
 use models::ModelOption;
 use tasks::TaskItem;
 use bots::BotProfile;
@@ -45,7 +47,8 @@ fn native(registry: &mut Registry) {
         .module::<Groups>()
         .module::<Tasks>()
         .module::<Models>()
-        .module::<Changes>();
+        .module::<Changes>()
+        .module::<Memories>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -233,6 +236,39 @@ impl Groups {
     /// 删一个群。
     pub fn remove(id: String) -> Result<(), String> {
         groups::delete(&id)
+    }
+}
+
+/// 记忆：三层（用户 / Bot / 项目）。
+#[module]
+pub struct Memories;
+
+#[module]
+impl Memories {
+    /// 全部记忆，最新的在前。
+    pub fn list() -> Vec<MemoryItem> {
+        memory::list_all()
+    }
+
+    /// 某个会话能看到的记忆。
+    pub fn visible(session_id: String, bot_id: String, member_bot_ids: Vec<String>) -> Vec<MemoryItem> {
+        let is_group = !member_bot_ids.is_empty();
+        memory::visible(if is_group { &session_id } else { "" }, &bot_id, &member_bot_ids)
+    }
+
+    /// 记一条。
+    pub fn add(scope: String, owner: String, text: String) -> Result<MemoryItem, String> {
+        memory::add(&scope, &owner, &text)
+    }
+
+    /// 改一条。
+    pub fn update(id: String, text: String) -> Result<MemoryItem, String> {
+        memory::update(&id, &text)
+    }
+
+    /// 删一条。
+    pub fn remove(id: String) -> Result<(), String> {
+        memory::remove(&id)
     }
 }
 

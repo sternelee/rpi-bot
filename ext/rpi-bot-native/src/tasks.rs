@@ -28,6 +28,8 @@ pub struct TaskItem {
     pub session_id: String,
     /// 是哪个 Bot 登记的。
     pub bot_id: String,
+    /// Bot 的显示名，群聊里靠它区分是谁的任务。
+    pub bot_name: String,
 }
 
 static TASKS: OnceLock<Mutex<HashMap<String, Vec<TaskItem>>>> = OnceLock::new();
@@ -52,6 +54,7 @@ pub fn list(session_id: &str) -> Vec<TaskItem> {
 pub fn upsert(
     session_id: &str,
     bot_id: &str,
+    bot_name: &str,
     id: &str,
     title: &str,
     status: &str,
@@ -76,6 +79,7 @@ pub fn upsert(
             status,
             session_id: session_id.to_string(),
             bot_id: bot_id.to_string(),
+            bot_name: bot_name.to_string(),
         });
     }
     list.clone()
@@ -113,10 +117,12 @@ pub struct TaskTool {
     session_id: String,
     /// 登记任务的 Bot。
     bot_id: String,
+    /// Bot 的显示名。
+    bot_name: String,
 }
 
 impl TaskTool {
-    pub fn new(session_id: String, bot_id: String) -> Self {
+    pub fn new(session_id: String, bot_id: String, bot_name: String) -> Self {
         let schema = Tool {
             name: "task".into(),
             description: "登记或更新一个任务项。做多步工作前先把步骤列出来，\
@@ -143,7 +149,7 @@ impl TaskTool {
             })),
             constrained_sampling: None,
         };
-        Self { schema, session_id, bot_id }
+        Self { schema, session_id, bot_id, bot_name }
     }
 }
 
@@ -170,7 +176,7 @@ impl AgentTool for TaskTool {
         let title = params["title"].as_str().unwrap_or("");
         let status = params["status"].as_str().unwrap_or("pending");
 
-        let list = upsert(&self.session_id, &self.bot_id, id, title, status);
+        let list = upsert(&self.session_id, &self.bot_id, &self.bot_name, id, title, status);
 
         // 推给 UI：整张列表一起发，UI 直接替换。
         crate::bridge::push_tasks(&self.session_id, &list);

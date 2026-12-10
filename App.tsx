@@ -911,7 +911,7 @@ function App() {
 
       {/* 窄屏任务进度 */}
       <If when={!wide() && tasks().length > 0}>
-        <TaskPanel tasks={tasks()} compact />
+        <TaskPanel tasks={tasks()} compact grouped={inGroup()} />
       </If>
 
       {/* 消息区 */}
@@ -1090,7 +1090,7 @@ function App() {
             <If when={wide()}>{sidebar()}</If>
             {chat()}
             <If when={wide() && !tasksHidden() && tasks().length > 0}>
-              <TaskPanel tasks={tasks()} onClose={() => tasksHidden.set(true)} />
+              <TaskPanel tasks={tasks()} grouped={inGroup()} onClose={() => tasksHidden.set(true)} />
             </If>
             <If when={wide() && !changesHidden() && fileChanges().length > 0}>
               <ChangesPanel

@@ -11,7 +11,7 @@ const statusLabel: Record<string, string> = {
 };
 
 /** 一个任务项：状态点 + 标题。 */
-function TaskRow(props: { task: TaskItem; index: number }) {
+function TaskRow(props: { task: TaskItem; index: number; showBot?: boolean }) {
   const t = props.task;
   const done = t.status === "done";
   const failed = t.status === "failed";
@@ -74,6 +74,7 @@ function TaskRow(props: { task: TaskItem; index: number }) {
           {t.title}
         </Text>
         <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
+          {props.showBot && t.botName ? `${t.botName} · ` : ""}
           {statusLabel[t.status] ?? t.status}
         </Text>
       </View>
@@ -91,10 +92,23 @@ export function TaskPanel(props: {
   /** 窄屏：横排紧凑版。 */
   compact?: boolean;
   onClose?: () => void;
+  /** 群聊里按 Bot 分组显示。 */
+  grouped?: boolean;
 }) {
   const done = props.tasks.filter((t) => t.status === "done").length;
   const total = props.tasks.length;
   if (total === 0) return null;
+
+  /** 按 Bot 分组，保持出现顺序。 */
+  const groups = (): { botId: string; botName: string; items: TaskItem[] }[] => {
+    const out: { botId: string; botName: string; items: TaskItem[] }[] = [];
+    for (const t of props.tasks) {
+      const g = out.find((x) => x.botId === t.botId);
+      if (g) g.items.push(t);
+      else out.push({ botId: t.botId, botName: t.botName || t.botId, items: [t] });
+    }
+    return out;
+  };
 
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
 
@@ -135,9 +149,15 @@ export function TaskPanel(props: {
           />
         </View>
         <Text style={{ fontSize: 12, color: token("muted-foreground"), numberOfLines: 1 }}>
-          {props.tasks.find((t) => t.status === "running")?.title ??
-            props.tasks.find((t) => t.status === "pending")?.title ??
-            "全部完成"}
+          {(() => {
+            const cur =
+              props.tasks.find((t) => t.status === "running") ??
+              props.tasks.find((t) => t.status === "pending");
+            if (!cur) return "全部完成";
+            return props.grouped && cur.botName
+              ? `${cur.botName}：${cur.title}`
+              : cur.title;
+          })()}
         </Text>
       </View>
     );
@@ -206,9 +226,52 @@ export function TaskPanel(props: {
 
       {/* 任务列表 */}
       <Scroll style={{ flex: 1 }} contentClass="px-2 pb-3">
-        <Each of={props.tasks} key={(t) => t.id}>
-          {(item, i) => <TaskRow task={item()} index={i()} />}
-        </Each>
+        <If
+          when={props.grouped && groups().length > 1}
+          else={
+            <Each of={props.tasks} key={(t) => t.id}>
+              {(item, i) => <TaskRow task={item()} index={i()} />}
+            </Each>
+          }
+        >
+          <Each of={groups()} key={(g) => g.botId}>
+            {(item) => {
+              const g = item();
+              const gDone = g.items.filter((t) => t.status === "done").length;
+              return (
+                <View style={{ gap: 2, marginBottom: 6 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingHorizontal: 10,
+                      paddingTop: 6,
+                      paddingBottom: 2,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        flex: 1,
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: token("muted-foreground"),
+                      }}
+                    >
+                      {g.botName}
+                    </Text>
+                    <Text style={{ fontSize: 10.5, color: token("muted-foreground") }}>
+                      {gDone}/{g.items.length}
+                    </Text>
+                  </View>
+                  <Each of={g.items} key={(t) => t.id}>
+                    {(task, i) => <TaskRow task={task()} index={i()} />}
+                  </Each>
+                </View>
+              );
+            }}
+          </Each>
+        </If>
       </Scroll>
     </View>
   );

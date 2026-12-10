@@ -242,10 +242,12 @@ fn make_after(bot_id: String) -> rpi_agent::hooks::AfterToolCall {
 fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
     let plan_only = current_mode() == "plan";
     let mut out = String::new();
+
     if !role.trim().is_empty() {
         out.push_str(role.trim());
         out.push_str("\n\n");
     }
+
     out.push_str(&format!(
         "## 你的工作目录\n\
          你可以读写文件的目录是 `{}`。所有路径都相对于它，不要访问这个目录之外的地方。\n\n\
@@ -253,9 +255,21 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
          - `read`：读一个文件。\n\
          - `write`：写一个新文件（会覆盖同名文件）。\n\
          - `edit`：改已有文件里的某一段。\n\
-         - `bash`：在这个目录里跑一条 shell 命令。\n\n\
+         - `bash`：在这个目录里跑一条 shell 命令。\n\
+         - `task`：登记或更新一个任务项。\n\
+         - `memory`：记住或查看长期记忆。\n\n\
          需要看文件、改文件、跑命令时直接用工具，不要凭空猜内容。\
-         工具返回的结果就是事实，按它回答。",
+         工具返回的结果就是事实，按它回答。\n\n\
+         ## 什么时候用 task\n\
+         要做三步以上的事时，先用 `task` 把步骤列出来（status 用 pending），\
+         每开始一步改成 running，做完改成 done。用户能在侧栏看到进度。\n\n\
+         ## 什么时候用 memory\n\
+         用户说了值得长期记住的事（偏好、习惯、项目背景、约定、重要决定）时，\
+         用 `memory` 记下来。scope 怎么选：\n\
+         - `user`：关于用户本人的（喜欢什么、怎么工作）\n\
+         - `bot`：关于你自己这个角色的经验\n\
+         - `project`：关于这个群或这个项目的\n\
+         不要记一次性的东西（比如「用户让我读一个文件」）。",
         workspace.display()
     ));
 
@@ -271,7 +285,13 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
 }
 
 /// 装配工具：内置 read/write/edit/bash（限制在 `workspace`）+ 全部 MCP 工具。
-async fn build_tools(workspace: &PathBuf, session_id: &str, bot_id: &str) -> Vec<HarnessTool> {
+async fn build_tools(
+    workspace: &PathBuf,
+    session_id: &str,
+    bot_id: &str,
+    bot_name: &str,
+    member_bot_ids: &[String],
+) -> Vec<HarnessTool> {
     let env = Arc::new(OsExecutionEnv::with_cwd(workspace.clone()));
     let as_exec: Arc<dyn ExecutionEnv> = env.clone();
     let as_mut: Arc<dyn MutatingEnv> = env;
@@ -286,8 +306,16 @@ async fn build_tools(workspace: &PathBuf, session_id: &str, bot_id: &str) -> Vec
         HarnessTool::new(Arc::new(crate::tasks::TaskTool::new(
             session_id.to_string(),
             bot_id.to_string(),
+            bot_name.to_string(),
         ))),
     ];
+
+    // 记忆：模型可以记和查。
+    tools.push(HarnessTool::new(Arc::new(crate::memory::MemoryTool::new(
+        session_id.to_string(),
+        bot_id.to_string(),
+        member_bot_ids.to_vec(),
+    ))));
 
     // MCP 工具：连不上就跳过，不影响内置工具。
     for tool in mcp::connect_all().await {
@@ -453,7 +481,28 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
         let workspace = workspace_root();
         std::fs::create_dir_all(&workspace)
             .map_err(|e| format!("创建 workspace 失败 {}：{e}", workspace.display()))?;
-        let tools = build_tools(&workspace, &bot_id, &bot_id).await;
+        // 群成员：在群里就是群的全部成员，私聊为空。
+        let group_id = current_group();
+        let member_ids: Vec<String> = if group_id.is_empty() {
+            Vec::new()
+        } else {
+            groups::find(&group_id).map(|g| g.bot_ids).unwrap_or_default()
+        };
+        // 工具归属的会话：群里是群 id，私聊是 bot id。
+        let tool_session = if group_id.is_empty() {
+            bot_id.clone()
+        } else {
+            group_id.clone()
+        };
+
+        let tools = build_tools(
+            &workspace,
+            &tool_session,
+            &bot_id,
+            &bot.name,
+            &member_ids,
+        )
+        .await;
         let tool_names: Vec<String> = tools
             .iter()
             .map(|t| t.tool.schema().name.clone())
@@ -464,7 +513,17 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
             models: vec![provider],
             tools,
             active_tool_names: tool_names,
-            system_prompt: Some(compose_system_prompt(&system_prompt, &workspace)),
+            system_prompt: Some({
+                let mut prompt = compose_system_prompt(&system_prompt, &workspace);
+                // 注入这个会话能看到的记忆。
+                let mem = crate::memory::visible(
+                    if group_id.is_empty() { "" } else { &group_id },
+                    &bot_id,
+                    &member_ids,
+                );
+                prompt.push_str(&crate::memory::render_for_prompt(&mem));
+                prompt
+            }),
             session,
             agent_emitter: Some(emitter),
             before_tool_call: Some(make_guard(bot_id.clone(), bot.name.clone())),

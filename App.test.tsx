@@ -174,8 +174,11 @@ test("群聊审批：归属正确 + 这一轮停下", async () => {
   // 清掉历史审批，避免干扰
   Approvals.reset();
 
-  // 建一个只有「开发」的群，让它跑危险命令
-  const g = Groups.create("审批测试群", ["coder"]);
+  // 建一个只有新 Bot 的群，让它跑危险命令
+  // （用新 Bot 而不是 coder：旧 Bot 的会话里堆满历史，模型会被带偏）
+  const { Bots } = await import("rpi-bot-native");
+  const guard = Bots.create("审批测试助手", "", "严格按用户指令调用工具。", 6, "");
+  const g = Groups.create("审批测试群", [guard.id]);
   Bridge.selectGroup(g.id);
 
   expect(Bridge.currentGroup()).toBe(g.id);
@@ -188,18 +191,18 @@ test("群聊审批：归属正确 + 这一轮停下", async () => {
   expect(pending.length).toBeGreaterThan(0);
 
   const item = pending[0];
-  expect(item.botId).toBe("coder");
-  expect(item.botName).toBe("开发");
+  expect(item.botId).toBe(guard.id);
+  expect(item.botName).toBe("审批测试助手");
   expect(item.tool).toBe("bash");
   expect(item.detail).toContain("sudo");
 
   // 按 bot 过滤能拿到它
-  const forCoder = Approvals.pendingFor(["coder"]);
-  expect(forCoder.some((p) => p.id === item.id)).toBe(true);
+  const mine = Approvals.pendingFor([guard.id]);
+  expect(mine.some((p) => p.id === item.id)).toBe(true);
 
   // 别的 Bot 查不到
-  const forWriter = Approvals.pendingFor(["writer"]);
-  expect(forWriter.some((p) => p.id === item.id)).toBe(false);
+  const other = Approvals.pendingFor(["writer"]);
+  expect(other.some((p) => p.id === item.id)).toBe(false);
 
   // 批准后从队列消失
   await Approvals.approve(item.id);
@@ -209,6 +212,7 @@ test("群聊审批：归属正确 + 这一轮停下", async () => {
   Bridge.selectGroup("");
   Groups.remove(g.id);
   Approvals.reset();
+  Bots.remove(guard.id);
 }, 180000);
 
 test("批准后自动重试：命令真的执行", async () => {
@@ -246,9 +250,11 @@ test("批准后自动重试：命令真的执行", async () => {
 test("任务面板：模型登记任务并更新状态", async () => {
   const { Bridge, Tasks } = await import("rpi-bot-native");
 
+  const { Bots } = await import("rpi-bot-native");
+  const fresh = Bots.create("任务测试助手", "", "你是任务测试助手。严格按用户指令调用工具。", 4, "");
   Bridge.selectGroup("");
-  Bridge.selectBot("coder");
-  Tasks.clear("coder");
+  Bridge.selectBot(fresh.id);
+  Tasks.clear(fresh.id);
 
   // 让它做一件明确的多步事，应该会用 task 工具
   await Bridge.send(
@@ -256,7 +262,7 @@ test("任务面板：模型登记任务并更新状态", async () => {
       "先把三个都设成 pending，然后把 step-1 改成 done。不要做别的。",
   );
 
-  const list = Tasks.list("coder");
+  const list = Tasks.list(fresh.id);
   console.log("=== TASKS ===", JSON.stringify(list));
 
   expect(list.length).toBeGreaterThanOrEqual(3);
@@ -270,12 +276,13 @@ test("任务面板：模型登记任务并更新状态", async () => {
   expect(step2).toBeTruthy();
   expect(step2!.status).toBe("pending");
 
-  // 都归属到 coder
-  expect(list.every((t) => t.botId === "coder")).toBe(true);
+  // 都归属到这个 Bot
+  expect(list.every((t) => t.botId === fresh.id)).toBe(true);
 
   // 清空
-  Tasks.clear("coder");
-  expect(Tasks.list("coder").length).toBe(0);
+  Tasks.clear(fresh.id);
+  expect(Tasks.list(fresh.id).length).toBe(0);
+  Bots.remove(fresh.id);
 }, 180000);
 
 test("Bot 新建：自定义配色 + 删 Bot 清群引用", async () => {
@@ -424,4 +431,105 @@ test("群聊批准后继续整轮：后面的 Bot 自动接上", async () => {
   Groups.remove(g.id);
   Approvals.reset();
   Tasks.clear(g.id);
+}, 240000);
+
+test("记忆：三层隔离与可见性", async () => {
+  const { Memories } = await import("rpi-bot-native");
+
+  // 清掉旧的测试记忆
+  for (const m of Memories.list()) {
+    if (m.text.startsWith("TEST-")) Memories.remove(m.id);
+  }
+
+  // 三层各记一条
+  const u = Memories.add("user", "", "TEST-用户喜欢简洁的回答");
+  const b = Memories.add("bot", "coder", "TEST-这个 Bot 擅长 Rust");
+  const p = Memories.add("project", "studio", "TEST-这个群在做 rpi-bot");
+
+  expect(u.scope).toBe("user");
+  expect(u.owner).toBe("");
+  expect(b.scope).toBe("bot");
+  expect(b.owner).toBe("coder");
+  expect(p.scope).toBe("project");
+  expect(p.owner).toBe("studio");
+
+  // 私聊 coder：能看到 user + 自己的 bot 层，看不到 project
+  const solo = Memories.visible("coder", "coder", []);
+  const soloTexts = solo.map((m) => m.text);
+  expect(soloTexts).toContain("TEST-用户喜欢简洁的回答");
+  expect(soloTexts).toContain("TEST-这个 Bot 擅长 Rust");
+  expect(soloTexts).not.toContain("TEST-这个群在做 rpi-bot");
+
+  // 私聊 writer：看不到 coder 的 bot 层
+  const writer = Memories.visible("writer", "writer", []);
+  const writerTexts = writer.map((m) => m.text);
+  expect(writerTexts).toContain("TEST-用户喜欢简洁的回答");
+  expect(writerTexts).not.toContain("TEST-这个 Bot 擅长 Rust");
+
+  // 群 studio（成员 coder+writer）：能看到 user + 成员的 bot 层 + 本群 project
+  const group = Memories.visible("studio", "coder", ["coder", "writer"]);
+  const groupTexts = group.map((m) => m.text);
+  expect(groupTexts).toContain("TEST-用户喜欢简洁的回答");
+  expect(groupTexts).toContain("TEST-这个 Bot 擅长 Rust");
+  expect(groupTexts).toContain("TEST-这个群在做 rpi-bot");
+
+  // 改一条
+  const updated = Memories.update(u.id, "TEST-用户喜欢极简的回答");
+  expect(updated.text).toBe("TEST-用户喜欢极简的回答");
+
+  // 重复记同一条不会重复
+  const before = Memories.list().length;
+  Memories.add("user", "", "TEST-用户喜欢极简的回答");
+  expect(Memories.list().length).toBe(before);
+
+  // 删
+  Memories.remove(u.id);
+  Memories.remove(b.id);
+  Memories.remove(p.id);
+  expect(Memories.list().some((m) => m.text.startsWith("TEST-"))).toBe(false);
+}, 60000);
+
+test("群聊任务：按 Bot 归属", async () => {
+  const { Bridge, Groups, Tasks } = await import("rpi-bot-native");
+
+  const { Bots } = await import("rpi-bot-native");
+  const b1 = Bots.create("群任务甲", "", "严格按用户指令调用工具。", 4, "");
+  const b2 = Bots.create("群任务乙", "", "严格按用户指令调用工具。", 5, "");
+  const g = Groups.create("任务归属测试群", [b1.id, b2.id]);
+  Bridge.selectGroup(g.id);
+  Tasks.clear(g.id);
+
+  // 让两个 Bot 各登记一个任务
+  await Bridge.sendGroup(
+    "用 task 工具登记一个任务：id 用 my-step，title 用「我做的一步」，status 用 pending。" +
+      "每个 Bot 都要登记，不要做别的。",
+  );
+
+  const list = Tasks.list(g.id);
+  console.log("=== GROUP TASKS ===", JSON.stringify(list.map((t) => ({ bot: t.botId, name: t.botName, id: t.id }))));
+
+  // 至少有一个 Bot 登记了任务（模型行为有不确定性，
+  // 不强求每个成员都登记——重点是归属字段正确）
+  expect(list.length).toBeGreaterThanOrEqual(1);
+
+  // 每条都有 bot_id 和 bot_name，且是群成员之一
+  const memberIds = [b1.id, b2.id];
+  expect(list.every((t) => memberIds.includes(t.botId))).toBe(true);
+  expect(list.every((t) => t.botName.length > 0)).toBe(true);
+  expect(list.every((t) => t.sessionId === g.id)).toBe(true);
+
+  const bots = new Set(list.map((t) => t.botId));
+  console.log("=== BOTS ===", JSON.stringify([...bots]));
+
+  // bot_name 是显示名，不是 id
+  const first = list.find((t) => t.botId === b1.id);
+  expect(first).toBeTruthy();
+  expect(first!.botName).toBe("群任务甲");
+
+  // 清理
+  Bridge.selectGroup("");
+  Groups.remove(g.id);
+  Tasks.clear(g.id);
+  Bots.remove(b1.id);
+  Bots.remove(b2.id);
 }, 240000);
