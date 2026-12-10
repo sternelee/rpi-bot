@@ -31,8 +31,10 @@ use rpi_tools::{
 };
 use tokio::runtime::Runtime;
 
+use crate::approval;
 use crate::bots;
 use crate::bridge;
+use crate::mcp;
 
 /// 运行时的全部可变状态。
 struct Inner {
@@ -89,6 +91,45 @@ pub fn workspace_root() -> PathBuf {
     PathBuf::from(home).join("rpi-bot-workspace")
 }
 
+/// 工具调用前的审批拦截器。
+///
+/// 危险调用返回 `block: true`，模型会收到一条「等待用户确认」的错误结果，
+/// 于是停下来问用户。用户批准后指纹进白名单，模型重试同一调用时放行。
+fn make_guard(bot_id: String) -> rpi_agent::hooks::BeforeToolCall {
+    Arc::new(move |ctx, _signal| {
+        let tool = ctx.tool_call.name.clone();
+        let args = ctx.args.clone();
+        let bot = bot_id.clone();
+        Box::pin(async move {
+            let Some((level, reason)) = approval::classify(&tool, &args) else {
+                return None; // 安全调用，直接放行
+            };
+            if approval::is_approved(&tool, &args) {
+                return None; // 用户已经批准过这一次
+            }
+
+            let item = approval::enqueue(&tool, &args, level, reason);
+            bridge::push(bridge::UiDelta::approval(
+                &bot,
+                &item.id,
+                &item.tool,
+                &item.detail,
+                &item.reason,
+            ));
+
+            Some(rpi_agent::types::BeforeToolCallResult {
+                block: true,
+                reason: Some(format!(
+                    "这条命令需要用户确认（{}）：{}。已把确认请求发给用户，请告诉用户你在等确认，不要自己重试。",
+                    reason, item.detail
+                )),
+                terminate: false,
+                args: None,
+            })
+        })
+    })
+}
+
 /// 把 Bot 自己的角色设定和工具说明拼成完整系统提示词。
 fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
     let mut out = String::new();
@@ -111,19 +152,25 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
     out
 }
 
-/// 装配内置工具：read / write / edit / bash，全部限制在 `workspace` 里。
-fn build_tools(workspace: &PathBuf) -> Vec<HarnessTool> {
+/// 装配工具：内置 read/write/edit/bash（限制在 `workspace`）+ 全部 MCP 工具。
+async fn build_tools(workspace: &PathBuf) -> Vec<HarnessTool> {
     let env = Arc::new(OsExecutionEnv::with_cwd(workspace.clone()));
     let as_exec: Arc<dyn ExecutionEnv> = env.clone();
     let as_mut: Arc<dyn MutatingEnv> = env;
     let ctx = ExecutionToolContext::new(as_exec, Some(as_mut));
 
-    vec![
+    let mut tools = vec![
         HarnessTool::new(create_read_tool(&ctx, None)),
         HarnessTool::new(create_write_tool(&ctx)),
         HarnessTool::new(create_edit_tool(&ctx)),
         HarnessTool::new(create_bash_tool(&ctx, None)),
-    ]
+    ];
+
+    // MCP 工具：连不上就跳过，不影响内置工具。
+    for tool in mcp::connect_all().await {
+        tools.push(HarnessTool::new(tool));
+    }
+    tools
 }
 
 /// `rpi` CLI 的 provider 配置，与 `rpi` 共用。
@@ -255,7 +302,7 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
         let workspace = workspace_root();
         std::fs::create_dir_all(&workspace)
             .map_err(|e| format!("创建 workspace 失败 {}：{e}", workspace.display()))?;
-        let tools = build_tools(&workspace);
+        let tools = build_tools(&workspace).await;
         let tool_names: Vec<String> = tools
             .iter()
             .map(|t| t.tool.schema().name.clone())
@@ -269,6 +316,7 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
             system_prompt: Some(compose_system_prompt(&system_prompt, &workspace)),
             session,
             agent_emitter: Some(emitter),
+            before_tool_call: Some(make_guard(bot_id.clone())),
             ..Default::default()
         })
         .await

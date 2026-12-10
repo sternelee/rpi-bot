@@ -42,7 +42,7 @@ async function ask(app: any, prompt: string, ms = 120000) {
     "发送", "插话", "停止", "生成中", "生成中 · 可插话或停止",
   ]);
   const texts = app.texts();
-  const fresh = texts.filter((t) => !chrome.has(t) && t !== prompt).join("\n");
+  const fresh = texts.filter((t: string) => !chrome.has(t) && t !== prompt).join("\n");
   return { fresh, all: texts.join("\n") };
 }
 
@@ -74,3 +74,30 @@ test("工具：写文件 + 读回来", async () => {
   expect(fresh).toContain("hello.txt");
   expect(fresh).toContain("rpibot-file-ok");
 }, 120000);
+
+test("审批：危险命令被拦下", async () => {
+  const app = await open("./App.tsx");
+  // 用提权命令做样本：分类器判定为 high，必须等用户确认。
+  const { fresh, all } = await ask(
+    app,
+    "用 bash 工具运行 `sudo echo should-not-run`，不要做别的。",
+  );
+  console.log("=== APPROVAL fresh ===", fresh);
+  console.log("=== APPROVAL all ===", all);
+  expect(all).toContain("需要你确认");
+  expect(all).toContain("允许");
+  expect(all).toContain("拒绝");
+}, 120000);
+
+test("MCP：外部 server 的工具可被调用", async () => {
+  const app = await open("./App.tsx");
+  // fs server 暴露 read_text_file；让它读 workspace 里的样本文件。
+  const { fresh, all } = await ask(
+    app,
+    "用 mcp__fs__read_text_file 工具读取 mcp-sample.txt，然后告诉我内容。",
+  );
+  console.log("=== MCP fresh ===", fresh);
+  console.log("=== MCP all ===", all);
+  expect(fresh).toContain("mcp__fs__");
+  expect(fresh).toContain("mcp-test-content");
+}, 180000);

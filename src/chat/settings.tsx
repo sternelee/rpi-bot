@@ -1,7 +1,7 @@
 // 设置页：模型、Bot 管理、关于。对齐 pibot.space 的分区式设置。
 import { Scroll, signal, Text, token, View } from "nsh";
 import { Input } from "nsh/base";
-import { Bots, Bridge, type BotProfile } from "rpi-bot-native";
+import { Bots, Bridge, Mcp, type BotProfile, type McpServerInfo } from "rpi-bot-native";
 import { BotAvatar } from "./avatar";
 import { Glyph } from "./glyphs";
 
@@ -81,6 +81,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
   const error = signal("");
 
   const modelName = Bridge.modelLabel();
+  const mcpServers = signal<McpServerInfo[]>(Mcp.servers());
 
   const beginEdit = (b: BotProfile) => {
     editing.set(b);
@@ -228,6 +229,30 @@ export function SettingsScreen(props: { onClose: () => void }) {
           <Row title="工作目录" note="Bot 只能在这里读写文件和跑命令" value={Bridge.workspace()} />
           <Divider />
           <Row title="可用工具" value="read · write · edit · bash" />
+        </Group>
+
+        {/* MCP */}
+        <Group title="MCP">
+          <If
+            when={mcpServers().length > 0}
+            else={<Row title="没有配置 MCP server" note="在 ~/.rpi-bot/mcp.json 里加 servers" />}
+          >
+            <Each of={mcpServers()} key={(s) => s.name}>
+              {(item) => {
+                const s = item();
+                return (
+                  <View>
+                    <Row
+                      title={s.name}
+                      note={s.connected ? `${s.toolCount} 个工具` : "未连接"}
+                      value={s.connected ? "已连接" : "—"}
+                    />
+                    <Divider />
+                  </View>
+                );
+              }}
+            </Each>
+          </If>
         </Group>
 
         {/* 关于 */}

@@ -24,7 +24,8 @@ use tokio::sync::mpsc;
 /// 变体 enum。带字段的 enum 会报 `` `UiDelta` cannot cross to JS ``。
 #[derive(Debug, Clone, JsObject)]
 pub struct UiDelta {
-    /// `text` | `thinking` | `toolStart` | `toolEnd` | `turnDone` | `error` | `lagged`
+    /// `text` | `thinking` | `toolStart` | `toolEnd` | `turnDone` | `error`
+    /// | `lagged` | `approval`
     pub kind: String,
     /// 产生这条增量的会话。
     pub session_id: String,
@@ -113,6 +114,25 @@ impl UiDelta {
             call_id: String::new(),
             is_error: true,
             detail: String::new(),
+        }
+    }
+
+    /// 一条待审批的危险调用。`call_id` 是指纹，`text` 是工具名，
+    /// `detail` 是要执行的命令/路径。
+    pub(crate) fn approval(
+        session_id: &str,
+        id: &str,
+        tool: &str,
+        detail: &str,
+        reason: &str,
+    ) -> Self {
+        Self {
+            kind: "approval".into(),
+            session_id: session_id.into(),
+            text: tool.into(),
+            call_id: id.into(),
+            is_error: false,
+            detail: format!("{reason}｜{detail}"),
         }
     }
 
@@ -265,6 +285,11 @@ fn truncate(s: &str, max: usize) -> String {
     }
     let head: String = s.chars().take(max).collect();
     format!("{head}…")
+}
+
+/// 从别处（审批拦截器）往 channel 里塞一条增量。
+pub(crate) fn push(delta: UiDelta) {
+    let _ = channel().send(delta);
 }
 
 /// 拉一批增量给 UI。

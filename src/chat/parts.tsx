@@ -298,3 +298,113 @@ export function SuggestionCard(props: {
     </View>
   );
 }
+
+/** 危险调用的审批卡：说明要做什么、为什么危险，给允许/拒绝。 */
+export function ApprovalCard(props: {
+  tool: string;
+  detail: string;
+  reason: string;
+  level: string;
+  onApprove: () => void;
+  onDeny: () => void;
+}) {
+  const high = props.level === "high";
+  return (
+    <View
+      style={{
+        borderRadius: 14,
+        borderCurve: "continuous",
+        backgroundColor: token("card"),
+        borderWidth: 1,
+        borderColor: high ? token("destructive") : token("border"),
+        padding: 13,
+        gap: 10,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 9 }}>
+        <View
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: 8,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: token("muted"),
+          }}
+        >
+          <Glyph name="alert" size={15} tint={token("destructive")} />
+        </View>
+        <View style={{ flex: 1, gap: 1 }}>
+          <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
+            需要你确认
+          </Text>
+          <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+            {props.reason}
+          </Text>
+        </View>
+      </View>
+
+      <View
+        style={{
+          borderRadius: 9,
+          backgroundColor: token("muted"),
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+        }}
+      >
+        <Text
+          style={{
+            userSelect: "text",
+            fontFamily: "monospace",
+            fontSize: 12.5,
+            lineHeight: 18,
+            color: token("foreground"),
+          }}
+        >
+          {props.tool} {props.detail}
+        </Text>
+      </View>
+
+      <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+        <View
+          onPress={props.onDeny}
+          role="button"
+          accessibilityLabel="拒绝"
+          style={{
+            height: 34,
+            paddingHorizontal: 14,
+            borderRadius: 17,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: token("muted"),
+          }}
+        >
+          <Text style={{ fontSize: 13, color: token("foreground") }}>拒绝</Text>
+        </View>
+        <View
+          onPress={props.onApprove}
+          role="button"
+          accessibilityLabel="允许"
+          style={{
+            height: 34,
+            paddingHorizontal: 16,
+            borderRadius: 17,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: high ? token("destructive") : token("primary"),
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 13,
+              fontWeight: "600",
+              color: token("primary-foreground"),
+            }}
+          >
+            允许
+          </Text>
+        </View>
+      </View>
+    </View>
+  );
+}

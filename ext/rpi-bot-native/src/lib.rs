@@ -12,10 +12,14 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+pub mod approval;
 pub mod bots;
 pub mod bridge;
+pub mod mcp;
 pub mod runtime;
 
+use approval::PendingApproval;
+use mcp::McpServerInfo;
 use bots::BotProfile;
 use bridge::UiDelta;
 
@@ -27,7 +31,9 @@ fn native(registry: &mut Registry) {
         .module::<Format>()
         .class::<Counter>()
         .module::<Bridge>()
-        .module::<Bots>();
+        .module::<Bots>()
+        .module::<Approvals>()
+        .module::<Mcp>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -113,6 +119,53 @@ impl Bots {
     /// 删一个 Bot。至少留一个。
     pub fn remove(id: String) -> Result<(), String> {
         bots::delete(&id)
+    }
+}
+
+/// 工具审批：查看待确认的危险调用，批准或拒绝。
+#[module]
+pub struct Approvals;
+
+#[module]
+impl Approvals {
+    /// 全部待审批的调用。
+    pub fn pending() -> Vec<PendingApproval> {
+        approval::list_pending()
+    }
+
+    /// 批准一条。批准后模型重试同一调用会直接放行。
+    pub fn approve(id: String) -> Result<(), String> {
+        approval::approve(&id)
+    }
+
+    /// 拒绝一条。
+    pub fn deny(id: String) -> Result<(), String> {
+        approval::deny(&id)
+    }
+
+    /// 清空全部待审批与已批准记录。换 Bot 或开新对话时调用。
+    pub fn reset() {
+        approval::reset_approved()
+    }
+}
+
+/// MCP：外部 server 的连接状态。
+#[module]
+pub struct Mcp;
+
+#[module]
+impl Mcp {
+    /// 配置里的全部 server 及连接状态。
+    pub fn servers() -> Vec<McpServerInfo> {
+        mcp::server_info()
+    }
+
+    /// 配置文件路径（按优先级）。
+    pub fn config_paths() -> Vec<String> {
+        mcp::config_paths()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
     }
 }
 

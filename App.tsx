@@ -19,10 +19,11 @@ import {
 } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Bots, Bridge, type BotProfile, type UiDelta } from "rpi-bot-native";
+import { Approvals, Bots, Bridge, type BotProfile, type UiDelta } from "rpi-bot-native";
 import { BotAvatar, BotRow } from "./src/chat/avatar";
 import { Glyph } from "./src/chat/glyphs";
 import {
+  ApprovalCard,
   AssistantHeader,
   Caret,
   ErrorRow,
@@ -52,8 +53,18 @@ interface Message {
   thinkingOpen: boolean;
   thinkingSeconds: number | null;
   tools: ToolItem[];
+  /** 这条回复里被拦下、等用户确认的危险调用。 */
+  approvals: ApprovalItem[];
   status: "streaming" | "done" | "error" | "stopped";
   error?: string;
+}
+
+interface ApprovalItem {
+  id: string;
+  tool: string;
+  detail: string;
+  reason: string;
+  level: string;
 }
 
 /** 每个 Bot 的会话历史，切回来还在。 */
@@ -96,6 +107,7 @@ function App() {
   const liveThinkingOpen = signal(false);
   const liveThinkingSeconds = signal<number | null>(null);
   const liveTools = signal<ToolItem[]>([]);
+  const liveApprovals = signal<ApprovalItem[]>([]);
 
   let pendingText = "";
   let pendingThinking = "";
@@ -145,6 +157,7 @@ function App() {
       tools: liveTools().map((t) =>
         t.state === "running" ? { ...t, state: "failed" as ToolState } : t,
       ),
+      approvals: liveApprovals(),
       status,
       error,
     };
@@ -156,6 +169,7 @@ function App() {
     liveText.set("");
     liveThinking.set("");
     liveTools.set([]);
+    liveApprovals.set([]);
     liveThinkingSeconds.set(null);
     running.set(false);
   };
@@ -187,6 +201,21 @@ function App() {
               : t,
           ),
         );
+      } else if (d.kind === "approval") {
+        // detail 是「原因｜命令」，拆开显示。
+        const sep = d.detail.indexOf("｜");
+        const reason = sep >= 0 ? d.detail.slice(0, sep) : d.detail;
+        const cmd = sep >= 0 ? d.detail.slice(sep + 1) : "";
+        liveApprovals.set([
+          ...liveApprovals(),
+          {
+            id: d.callId,
+            tool: d.text,
+            detail: cmd,
+            reason,
+            level: reason.includes("提权") || reason.includes("删除") ? "high" : "medium",
+          },
+        ]);
       } else if (d.kind === "error") {
         freeze("error", d.text);
       } else if (d.kind === "turnDone") {
@@ -219,7 +248,7 @@ function App() {
 
     setMessages([
       ...messages(),
-      { id: userId, role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], status: "done" },
+      { id: userId, role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], status: "done" },
     ]);
     draft.set("");
     running.set(true);
@@ -228,6 +257,7 @@ function App() {
     liveThinking.set("");
     liveThinkingOpen.set(false);
     liveTools.set([]);
+    liveApprovals.set([]);
     liveThinkingSeconds.set(null);
     following.set(true);
     thinkStartedAt = 0;
@@ -250,14 +280,14 @@ function App() {
     draft.set("");
     setMessages([
       ...messages(),
-      { id: nextId(), role: "user", text: `（插话）${body}`, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], status: "done" },
+      { id: nextId(), role: "user", text: `（插话）${body}`, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], status: "done" },
     ]);
     try {
       await Bridge.steer(body);
     } catch (e) {
       setMessages([
         ...messages(),
-        { id: nextId(), role: "assistant", text: "", thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], status: "error", error: String(e) },
+        { id: nextId(), role: "assistant", text: "", thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], status: "error", error: String(e) },
       ]);
     }
   };
@@ -302,6 +332,7 @@ function App() {
         thinkingOpen: liveThinkingOpen(),
         thinkingSeconds: liveThinkingSeconds(),
         tools: liveTools(),
+        approvals: liveApprovals(),
         status: "streaming",
       },
     ];
@@ -345,6 +376,43 @@ function App() {
           <View style={{ gap: 8 }}>
             <Each of={m().tools} key={(t) => t.id}>
               {(t) => <ToolCard name={t().name} state={t().state} detail={t().detail} />}
+            </Each>
+          </View>
+        ) : null}
+
+        {m().approvals.length > 0 ? (
+          <View style={{ gap: 8 }}>
+            <Each of={m().approvals} key={(a) => a.id}>
+              {(a) => (
+                <ApprovalCard
+                  tool={a().tool}
+                  detail={a().detail}
+                  reason={a().reason}
+                  level={a().level}
+                  onApprove={() => {
+                    Approvals.approve(a().id);
+                    setMessages(
+                      messages().map((x) =>
+                        x.id === m().id
+                          ? { ...x, approvals: x.approvals.filter((y) => y.id !== a().id) }
+                          : x,
+                      ),
+                    );
+                    liveApprovals.set(liveApprovals().filter((y) => y.id !== a().id));
+                  }}
+                  onDeny={() => {
+                    Approvals.deny(a().id);
+                    setMessages(
+                      messages().map((x) =>
+                        x.id === m().id
+                          ? { ...x, approvals: x.approvals.filter((y) => y.id !== a().id) }
+                          : x,
+                      ),
+                    );
+                    liveApprovals.set(liveApprovals().filter((y) => y.id !== a().id));
+                  }}
+                />
+              )}
             </Each>
           </View>
         ) : null}
