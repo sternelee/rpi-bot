@@ -2,7 +2,7 @@
 import { Scroll, signal, Text, token, View } from "nsh";
 import { Input } from "nsh/base";
 import { Bots, Bridge, Mcp, type BotProfile, type McpServerInfo } from "rpi-bot-native";
-import { BotAvatar } from "./avatar";
+import { botColor, BotAvatar } from "./avatar";
 import { Glyph } from "./glyphs";
 
 /** 一行设置项：标题 + 说明 + 右侧值。 */
@@ -75,9 +75,12 @@ export function SettingsScreen(props: { onClose: () => void }) {
   const bots = signal<BotProfile[]>(Bots.list());
   const current = signal(Bridge.currentBot());
   const editing = signal<BotProfile | null>(null);
+  /** 是否在新建（编辑弹层复用，但保存走 create）。 */
+  const creating = signal(false);
   const draftName = signal("");
   const draftSubtitle = signal("");
   const draftPrompt = signal("");
+  const draftColor = signal(0);
   const error = signal("");
 
   const modelName = Bridge.modelLabel();
@@ -92,6 +95,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
     draftName.set(b.name);
     draftSubtitle.set(b.subtitle);
     draftPrompt.set(b.systemPrompt);
+    draftColor.set(b.color);
     error.set("");
   };
 
@@ -99,7 +103,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
     const b = editing();
     if (!b) return;
     try {
-      Bots.update(b.id, draftName(), draftSubtitle(), draftPrompt());
+      Bots.update(b.id, draftName(), draftSubtitle(), draftPrompt(), draftColor());
       bots.set(Bots.list());
       editing.set(null);
     } catch (e) {
@@ -122,10 +126,28 @@ export function SettingsScreen(props: { onClose: () => void }) {
     }
   };
 
+  /** 新建：开一个空白编辑器，保存时才真正建。 */
   const addBot = () => {
+    editing.set(null);
+    creating.set(true);
+    draftName.set("");
+    draftSubtitle.set("");
+    draftPrompt.set("");
+    // 挑一个还没被占用的配色
+    const used = new Set(bots().map((b) => b.color));
+    let c = 0;
+    while (c < 8 && used.has(c)) c++;
+    draftColor.set(c % 8);
+    error.set("");
+  };
+
+  /** 新建时保存。 */
+  const createBot = () => {
     try {
-      const b = Bots.create("新 Bot", "说说它能做什么", "");
+      const b = Bots.create(draftName(), draftSubtitle(), draftPrompt(), draftColor());
       bots.set(Bots.list());
+      creating.set(false);
+      // 建完直接进编辑态，方便继续调
       beginEdit(b);
     } catch (e) {
       error.set(String(e));
@@ -274,7 +296,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
       </Scroll>
 
       {/* 编辑弹层 */}
-      <If when={editing() !== null}>
+      <If when={editing() !== null || creating()}>
         <View
           style={{
             position: "absolute",
@@ -301,9 +323,12 @@ export function SettingsScreen(props: { onClose: () => void }) {
             gap: 12,
           }}
         >
-          <Text style={{ fontSize: 16, fontWeight: "600", color: token("foreground") }}>
-            编辑 Bot
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+            <BotAvatar color={draftColor()} size={30} />
+            <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: token("foreground") }}>
+              {creating() ? "新建 Bot" : "编辑 Bot"}
+            </Text>
+          </View>
 
           <View style={{ gap: 6 }}>
             <Text style={{ fontSize: 12, color: token("muted-foreground") }}>名字</Text>
@@ -342,6 +367,38 @@ export function SettingsScreen(props: { onClose: () => void }) {
           </View>
 
           <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>配色</Text>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <Each of={[0, 1, 2, 3, 4, 5, 6, 7]}>
+                {(item) => {
+                  const c = item();
+                  const picked = draftColor() === c;
+                  return (
+                    <View
+                      onPress={() => draftColor.set(c)}
+                      role="button"
+                      accessibilityLabel={`配色 ${c + 1}`}
+                      accessibilityState={{ selected: picked }}
+                      style={{
+                        width: 30,
+                        height: 30,
+                        borderRadius: 15,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: botColor(c),
+                        borderWidth: picked ? 2.5 : 0,
+                        borderColor: token("foreground"),
+                      }}
+                    >
+                      {picked ? <Glyph name="check" size={13} tint="#FFFFFF" /> : null}
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
+
+          <View style={{ gap: 6 }}>
             <Text style={{ fontSize: 12, color: token("muted-foreground") }}>系统提示词</Text>
             <Input
               value={draftPrompt()}
@@ -363,23 +420,30 @@ export function SettingsScreen(props: { onClose: () => void }) {
           </View>
 
           <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+            <If when={!creating()}>
+              <View
+                onPress={() => remove(editing()!)}
+                role="button"
+                accessibilityLabel="删除"
+                style={{
+                  height: 36,
+                  paddingHorizontal: 14,
+                  borderRadius: 18,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: token("muted"),
+                }}
+              >
+                <Text style={{ fontSize: 13.5, color: token("destructive") }}>删除</Text>
+              </View>
+            </If>
+            <View style={{ flex: 1 }} />
             <View
-              onPress={() => remove(editing()!)}
-              role="button"
-              accessibilityLabel="删除"
-              style={{
-                height: 36,
-                paddingHorizontal: 14,
-                borderRadius: 18,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: token("muted"),
+              onPress={() => {
+                editing.set(null);
+                creating.set(false);
+                error.set("");
               }}
-            >
-              <Text style={{ fontSize: 13.5, color: token("destructive") }}>删除</Text>
-            </View>
-            <View
-              onPress={() => editing.set(null)}
               role="button"
               accessibilityLabel="取消"
               style={{
@@ -394,9 +458,9 @@ export function SettingsScreen(props: { onClose: () => void }) {
               <Text style={{ fontSize: 13.5, color: token("foreground") }}>取消</Text>
             </View>
             <View
-              onPress={save}
+              onPress={() => (creating() ? createBot() : save())}
               role="button"
-              accessibilityLabel="保存"
+              accessibilityLabel={creating() ? "创建" : "保存"}
               style={{
                 height: 36,
                 paddingHorizontal: 16,
@@ -407,7 +471,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
               }}
             >
               <Text style={{ fontSize: 13.5, fontWeight: "600", color: token("primary-foreground") }}>
-                保存
+                {creating() ? "创建" : "保存"}
               </Text>
             </View>
           </View>

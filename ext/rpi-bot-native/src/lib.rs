@@ -132,19 +132,35 @@ impl Bots {
         bots::load_all()
     }
 
-    /// 新建一个 Bot。
-    pub fn create(name: String, subtitle: String, system_prompt: String) -> Result<BotProfile, String> {
-        bots::create(name, subtitle, system_prompt)
+    /// 新建一个 Bot。`color` 是 0..=7 的预设色，传 -1 表示自动分配。
+    pub fn create(
+        name: String,
+        subtitle: String,
+        system_prompt: String,
+        color: i32,
+    ) -> Result<BotProfile, String> {
+        let c = if (0..8).contains(&color) {
+            Some(color as u32)
+        } else {
+            None
+        };
+        bots::create(name, subtitle, system_prompt, c)
     }
 
-    /// 改一个 Bot 的档案。
+    /// 改一个 Bot 的档案。`color` 传 -1 表示不改。
     pub fn update(
         id: String,
         name: String,
         subtitle: String,
         system_prompt: String,
+        color: i32,
     ) -> Result<BotProfile, String> {
-        bots::update(id, name, subtitle, system_prompt)
+        let c = if (0..8).contains(&color) {
+            Some(color as u32)
+        } else {
+            None
+        };
+        bots::update(id, name, subtitle, system_prompt, c)
     }
 
     /// 删一个 Bot。至少留一个。

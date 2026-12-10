@@ -106,7 +106,14 @@ pub fn find(id: &str) -> Option<BotProfile> {
 }
 
 /// 新建一个 Bot，id 由名字派生并去重。
-pub fn create(name: String, subtitle: String, system_prompt: String) -> Result<BotProfile, String> {
+///
+/// `color` 是 0..=7 的预设色索引；传 `None` 就按现有数量自动分配。
+pub fn create(
+    name: String,
+    subtitle: String,
+    system_prompt: String,
+    color: Option<u32>,
+) -> Result<BotProfile, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("名字不能为空".into());
@@ -127,7 +134,7 @@ pub fn create(name: String, subtitle: String, system_prompt: String) -> Result<B
         } else {
             subtitle.trim().to_string()
         },
-        color: (list.len() as u32) % 8,
+        color: color.unwrap_or((list.len() as u32) % 8) % 8,
         system_prompt,
         model_id: String::new(),
     };
@@ -142,6 +149,7 @@ pub fn update(
     name: String,
     subtitle: String,
     system_prompt: String,
+    color: Option<u32>,
 ) -> Result<BotProfile, String> {
     let mut list = load_all();
     let idx = list
@@ -153,6 +161,9 @@ pub fn update(
     }
     list[idx].subtitle = subtitle.trim().to_string();
     list[idx].system_prompt = system_prompt;
+    if let Some(c) = color {
+        list[idx].color = c % 8;
+    }
     let bot = list[idx].clone();
     save_all(&list)?;
     Ok(bot)
@@ -169,7 +180,24 @@ pub fn delete(id: &str) -> Result<(), String> {
     if list.len() == before {
         return Err(format!("没有这个 Bot：{id}"));
     }
-    save_all(&list)
+    save_all(&list)?;
+
+    // 群里的引用也要清掉，否则群成员列表里会留一个死 id。
+    // 群被清空成员就一起删掉——空群没有意义。
+    let mut groups = crate::groups::load_all();
+    let mut changed = false;
+    for g in groups.iter_mut() {
+        let n = g.bot_ids.len();
+        g.bot_ids.retain(|b| b != id);
+        if g.bot_ids.len() != n {
+            changed = true;
+        }
+    }
+    groups.retain(|g| !g.bot_ids.is_empty());
+    if changed {
+        crate::groups::save_all_public(&groups)?;
+    }
+    Ok(())
 }
 
 fn slug(name: &str) -> String {

@@ -56,6 +56,10 @@ pub fn load_all() -> Vec<Group> {
     list
 }
 
+pub(crate) fn save_all_public(list: &[Group]) -> Result<(), String> {
+    save_all(list)
+}
+
 fn save_all(list: &[Group]) -> Result<(), String> {
     let path = store_path();
     if let Some(dir) = path.parent() {

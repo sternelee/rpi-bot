@@ -277,3 +277,52 @@ test("任务面板：模型登记任务并更新状态", async () => {
   Tasks.clear("coder");
   expect(Tasks.list("coder").length).toBe(0);
 }, 180000);
+
+test("Bot 新建：自定义配色 + 删 Bot 清群引用", async () => {
+  const { Bots, Groups } = await import("rpi-bot-native");
+
+  const before = Bots.list().length;
+
+  // 新建，指定配色 5
+  const b = Bots.create("测试助手", "专门跑测试", "你是测试助手。", 5);
+  expect(b.name).toBe("测试助手");
+  expect(b.color).toBe(5);
+  expect(b.systemPrompt).toBe("你是测试助手。");
+  expect(Bots.list().length).toBe(before + 1);
+
+  // 改配色
+  const updated = Bots.update(b.id, "测试助手改名", "改过的说明", "新提示词", 2);
+  expect(updated.name).toBe("测试助手改名");
+  expect(updated.color).toBe(2);
+
+  // 传 -1 表示不改配色
+  const kept = Bots.update(b.id, "再改一次", "", "", -1);
+  expect(kept.color).toBe(2);
+
+  // 建一个群把这个 Bot 拉进去
+  const g = Groups.create("清理测试群", [b.id, "researcher"]);
+  expect(g.botIds).toContain(b.id);
+
+  // 删 Bot：群里的引用应该被清掉
+  Bots.remove(b.id);
+  const gAfter = Groups.list().find((x) => x.id === g.id);
+  expect(gAfter).toBeTruthy();
+  expect(gAfter!.botIds).not.toContain(b.id);
+  expect(gAfter!.botIds).toContain("researcher");
+
+  // 清理
+  Groups.remove(g.id);
+  expect(Bots.list().length).toBe(before);
+}, 60000);
+
+test("删 Bot 后群成员清空则群一起删掉", async () => {
+  const { Bots, Groups } = await import("rpi-bot-native");
+
+  const b = Bots.create("独占助手", "", "", 3);
+  const g = Groups.create("只有它的群", [b.id]);
+
+  Bots.remove(b.id);
+
+  // 群成员被清空，群本身也应该没了
+  expect(Groups.list().some((x) => x.id === g.id)).toBe(false);
+}, 60000);
