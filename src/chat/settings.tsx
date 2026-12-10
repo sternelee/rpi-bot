@@ -1,7 +1,7 @@
 // 设置页：模型、Bot 管理、关于。对齐 pibot.space 的分区式设置。
 import { Scroll, signal, Text, token, View } from "nsh";
 import { Input } from "nsh/base";
-import { Bots, Bridge, Mcp, type BotProfile, type McpServerInfo } from "rpi-bot-native";
+import { Bots, Bridge, Mcp, Models, type BotProfile, type McpServerInfo, type ModelOption } from "rpi-bot-native";
 import { botColor, BotAvatar } from "./avatar";
 import { Glyph } from "./glyphs";
 
@@ -81,6 +81,8 @@ export function SettingsScreen(props: { onClose: () => void }) {
   const draftSubtitle = signal("");
   const draftPrompt = signal("");
   const draftColor = signal(0);
+  const draftModel = signal("");
+  const allModels = signal<ModelOption[]>(Models.list());
   const error = signal("");
 
   const modelName = Bridge.modelLabel();
@@ -96,6 +98,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
     draftSubtitle.set(b.subtitle);
     draftPrompt.set(b.systemPrompt);
     draftColor.set(b.color);
+    draftModel.set(b.modelId);
     error.set("");
   };
 
@@ -103,7 +106,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
     const b = editing();
     if (!b) return;
     try {
-      Bots.update(b.id, draftName(), draftSubtitle(), draftPrompt(), draftColor());
+      Bots.update(b.id, draftName(), draftSubtitle(), draftPrompt(), draftColor(), draftModel());
       bots.set(Bots.list());
       editing.set(null);
     } catch (e) {
@@ -133,6 +136,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
     draftName.set("");
     draftSubtitle.set("");
     draftPrompt.set("");
+    draftModel.set("");
     // 挑一个还没被占用的配色
     const used = new Set(bots().map((b) => b.color));
     let c = 0;
@@ -144,7 +148,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
   /** 新建时保存。 */
   const createBot = () => {
     try {
-      const b = Bots.create(draftName(), draftSubtitle(), draftPrompt(), draftColor());
+      const b = Bots.create(draftName(), draftSubtitle(), draftPrompt(), draftColor(), draftModel());
       bots.set(Bots.list());
       creating.set(false);
       // 建完直接进编辑态，方便继续调
@@ -224,6 +228,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
                         style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 1 }}
                       >
                         {b.subtitle}
+                        {b.modelId ? ` · ${b.modelId.split("/").pop()}` : ""}
                       </Text>
                     </View>
                     <Glyph name="caret-down" size={13} tint={token("muted-foreground")} />
@@ -395,6 +400,68 @@ export function SettingsScreen(props: { onClose: () => void }) {
                   );
                 }}
               </Each>
+            </View>
+          </View>
+
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+              模型（留空用默认：{Models.defaultLabel()}）
+            </Text>
+            <View
+              style={{
+                borderRadius: 10,
+                backgroundColor: token("muted"),
+                padding: 4,
+                maxHeight: 168,
+              }}
+            >
+              <Scroll style={{ maxHeight: 160 }} contentClass="gap-1">
+                <View
+                  onPress={() => draftModel.set("")}
+                  role="button"
+                  accessibilityLabel="默认模型"
+                  accessibilityState={{ selected: draftModel() === "" }}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    backgroundColor:
+                      draftModel() === "" ? token("secondary") : "transparent",
+                  }}
+                >
+                  <Text style={{ fontSize: 13, color: token("foreground") }}>
+                    默认（{Models.defaultLabel()}）
+                  </Text>
+                </View>
+                <Each of={allModels()} key={(m) => m.id}>
+                  {(item) => {
+                    const m = item();
+                    const picked = draftModel() === m.id;
+                    return (
+                      <View
+                        onPress={() => draftModel.set(m.id)}
+                        role="button"
+                        accessibilityLabel={m.label}
+                        accessibilityState={{ selected: picked }}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 8,
+                          borderRadius: 8,
+                          backgroundColor: picked ? token("secondary") : "transparent",
+                        }}
+                      >
+                        <Text style={{ fontSize: 13, color: token("foreground") }}>
+                          {m.label}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
+                          {m.provider}
+                          {m.context > 0 ? ` · ${Math.round(m.context / 1000)}K` : ""}
+                        </Text>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </Scroll>
             </View>
           </View>
 

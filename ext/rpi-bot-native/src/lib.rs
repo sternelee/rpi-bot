@@ -15,14 +15,18 @@ use nsh_core::prelude::*;
 pub mod approval;
 pub mod bots;
 pub mod bridge;
+pub mod changes;
 pub mod groups;
 pub mod mcp;
+pub mod models;
 pub mod runtime;
 pub mod tasks;
 
 use approval::PendingApproval;
 use groups::Group;
 use mcp::McpServerInfo;
+use changes::FileChange;
+use models::ModelOption;
 use tasks::TaskItem;
 use bots::BotProfile;
 use bridge::UiDelta;
@@ -39,7 +43,9 @@ fn native(registry: &mut Registry) {
         .module::<Approvals>()
         .module::<Mcp>()
         .module::<Groups>()
-        .module::<Tasks>();
+        .module::<Tasks>()
+        .module::<Models>()
+        .module::<Changes>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -138,13 +144,14 @@ impl Bots {
         subtitle: String,
         system_prompt: String,
         color: i32,
+        model_id: String,
     ) -> Result<BotProfile, String> {
         let c = if (0..8).contains(&color) {
             Some(color as u32)
         } else {
             None
         };
-        bots::create(name, subtitle, system_prompt, c)
+        bots::create(name, subtitle, system_prompt, c, model_id)
     }
 
     /// 改一个 Bot 的档案。`color` 传 -1 表示不改。
@@ -154,13 +161,14 @@ impl Bots {
         subtitle: String,
         system_prompt: String,
         color: i32,
+        model_id: String,
     ) -> Result<BotProfile, String> {
         let c = if (0..8).contains(&color) {
             Some(color as u32)
         } else {
             None
         };
-        bots::update(id, name, subtitle, system_prompt, c)
+        bots::update(id, name, subtitle, system_prompt, c, model_id)
     }
 
     /// 删一个 Bot。至少留一个。
@@ -225,6 +233,45 @@ impl Groups {
     /// 删一个群。
     pub fn remove(id: String) -> Result<(), String> {
         groups::delete(&id)
+    }
+}
+
+/// 文件改动：Bot 改过什么，能撤回。
+#[module]
+pub struct Changes;
+
+#[module]
+impl Changes {
+    /// 某个会话的全部改动，最新的在前。
+    pub fn list(session_id: String) -> Vec<FileChange> {
+        changes::list(&session_id)
+    }
+
+    /// 撤回一条改动。
+    pub fn revert(session_id: String, change_id: String) -> Result<String, String> {
+        changes::revert(&session_id, &change_id)
+    }
+
+    /// 清空某个会话的改动记录（不还原文件）。
+    pub fn clear(session_id: String) {
+        changes::clear(&session_id);
+    }
+}
+
+/// 模型目录：可选模型列表。
+#[module]
+pub struct Models;
+
+#[module]
+impl Models {
+    /// 全部可选模型，格式 `provider/model`。
+    pub fn list() -> Vec<ModelOption> {
+        models::list()
+    }
+
+    /// 默认模型的显示名。
+    pub fn default_label() -> String {
+        models::default_label()
     }
 }
 

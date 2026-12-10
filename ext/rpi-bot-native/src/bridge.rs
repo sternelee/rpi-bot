@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, JsObject)]
 pub struct UiDelta {
     /// `text` | `thinking` | `toolStart` | `toolEnd` | `turnDone` | `error`
-    /// | `lagged` | `approval` | `usage` | `speaker` | `tasks`
+    /// | `lagged` | `approval` | `usage` | `speaker` | `tasks` | `changes`
     pub kind: String,
     /// 产生这条增量的会话。
     pub session_id: String,
@@ -356,6 +356,20 @@ pub(crate) fn push_tasks(session_id: &str, list: &[crate::tasks::TaskItem]) {
     let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
     let _ = channel().send(UiDelta {
         kind: "tasks".into(),
+        session_id: session_id.into(),
+        text: String::new(),
+        call_id: String::new(),
+        is_error: false,
+        detail: json,
+        speaker: String::new(),
+    });
+}
+
+/// 把整张文件改动列表推给 UI。`detail` 是 JSON 数组。
+pub(crate) fn push_changes(session_id: &str, list: &[crate::changes::FileChange]) {
+    let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
+    let _ = channel().send(UiDelta {
+        kind: "changes".into(),
         session_id: session_id.into(),
         text: String::new(),
         call_id: String::new(),

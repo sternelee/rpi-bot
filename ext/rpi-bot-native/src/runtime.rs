@@ -33,9 +33,11 @@ use tokio::runtime::Runtime;
 
 use crate::approval;
 use crate::bots;
+use crate::changes;
 use crate::groups;
 use crate::bridge;
 use crate::mcp;
+use crate::models;
 
 /// 运行时的全部可变状态。
 struct Inner {
@@ -139,10 +141,14 @@ pub fn workspace_root() -> PathBuf {
 fn make_guard(bot_id: String, bot_name: String) -> rpi_agent::hooks::BeforeToolCall {
     Arc::new(move |ctx, _signal| {
         let tool = ctx.tool_call.name.clone();
+        let call_id = ctx.tool_call.id.clone();
         let args = ctx.args.clone();
         let bot = bot_id.clone();
         let name = bot_name.clone();
         Box::pin(async move {
+            // 写文件前先快照，after_tool_call 里对比出 diff。
+            changes::snapshot_before(&call_id, &tool, &args);
+
             let Some((level, reason)) = approval::classify(&tool, &args) else {
                 return None; // 安全调用，直接放行
             };
@@ -174,6 +180,24 @@ fn make_guard(bot_id: String, bot_name: String) -> rpi_agent::hooks::BeforeToolC
                 terminate: false,
                 args: None,
             })
+        })
+    })
+}
+
+/// 工具执行后的钩子：记录文件改动并推给 UI。
+fn make_after(bot_id: String) -> rpi_agent::hooks::AfterToolCall {
+    Arc::new(move |ctx, _signal| {
+        let tool = ctx.tool_call.name.clone();
+        let call_id = ctx.tool_call.id.clone();
+        let bot = bot_id.clone();
+        Box::pin(async move {
+            let session = current_group();
+            let session = if session.is_empty() { bot.clone() } else { session };
+            if let Some(change) = changes::record_after(&call_id, &tool, &session, &bot) {
+                bridge::push_changes(&session, &changes::list(&session));
+                let _ = change; // 列表里已经有了
+            }
+            None
         })
     })
 }
@@ -297,7 +321,9 @@ fn read_deepseek_config() -> Result<DeepSeekConfig, String> {
 
 /// 为一个 Bot 建 harness。会话目录按 bot id 分开，切回来能接着聊。
 fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
-    let cfg = read_deepseek_config()?;
+    // 按 Bot 指定的模型选 provider；没指定就用默认。
+    let (provider_name, pcfg, entry) = models::resolve(&bot.model_id)
+        .ok_or_else(|| "models.json 里没有任何可用模型".to_string())?;
     let inner = inner();
     let handle = inner.runtime.handle().clone();
     let emitter = inner.emitter.clone();
@@ -334,32 +360,58 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
         );
         let session = Session::new(storage, None);
 
-        let mut model = Model::new(
-            cfg.model_id.clone(),
-            cfg.model_name.clone(),
-            Api::OpenaiCompletions,
-            "deepseek",
-            cfg.base_url.clone(),
-        );
-        model.reasoning = cfg.model_id.contains("reason");
-        model.input = vec![rpi_ai::InputModality::Text];
-        model.context_window = 64_000;
-        model.max_tokens = 8_192;
-        model.compat = Some(rpi_ai::StreamingProtocolCompat::OpenaiCompletions(
-            serde_json::from_value(serde_json::json!({
-                "thinkingFormat": "deepseek",
-                "requiresReasoningContentOnAssistantMessages": true,
-                "supportsReasoningEffort": false
-            }))
-            .map_err(|e| format!("compat 配置无效：{e}"))?,
-        ));
+        // API 协议：配置里写什么用什么，默认 OpenAI-compatible。
+        let api = match pcfg.api.as_str() {
+            "anthropic-messages" => Api::AnthropicMessages,
+            "openai-responses" => Api::OpenaiResponses,
+            _ => Api::OpenaiCompletions,
+        };
 
-        let provider = OpenAiCompletionsProvider::with_models_without_env_api_key(
-            "deepseek",
-            Some(cfg.api_key.clone()),
-            reqwest::Client::new(),
-            vec![model.clone()],
+        let mut model = Model::new(
+            entry.id.clone(),
+            if entry.name.is_empty() { entry.id.clone() } else { entry.name.clone() },
+            api.clone(),
+            provider_name.clone(),
+            pcfg.base_url.clone(),
         );
+        model.reasoning = entry.reasoning;
+        model.input = vec![rpi_ai::InputModality::Text];
+        model.context_window = if entry.context_window > 0 {
+            entry.context_window as u64
+        } else {
+            64_000u64
+        };
+        model.max_tokens = 8_192;
+
+        // DeepSeek 需要特殊的 thinking 格式；其他 provider 用默认。
+        if provider_name == "deepseek" {
+            model.compat = Some(rpi_ai::StreamingProtocolCompat::OpenaiCompletions(
+                serde_json::from_value(serde_json::json!({
+                    "thinkingFormat": "deepseek",
+                    "requiresReasoningContentOnAssistantMessages": true,
+                    "supportsReasoningEffort": false
+                }))
+                .map_err(|e| format!("compat 配置无效：{e}"))?,
+            ));
+        }
+
+        // 按协议选 provider 实现。目前只接了 OpenAI-compatible 和 Anthropic。
+        let provider: Arc<dyn Provider> = match api {
+            Api::AnthropicMessages => {
+                use rpi_ai::providers::anthropic::AnthropicProvider;
+                Arc::new(AnthropicProvider::with_models_without_env_api_key(
+                    Some(pcfg.api_key.clone()),
+                    reqwest::Client::new(),
+                    vec![model.clone()],
+                ))
+            }
+            _ => Arc::new(OpenAiCompletionsProvider::with_models_without_env_api_key(
+                provider_name.clone(),
+                Some(pcfg.api_key.clone()),
+                reqwest::Client::new(),
+                vec![model.clone()],
+            )),
+        };
 
         // 工具的工作目录：Bot 只能在这里读写和跑命令。
         let workspace = workspace_root();
@@ -373,13 +425,14 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
 
         let harness = AgentHarness::create(AgentHarnessOptions {
             model,
-            models: vec![Arc::new(provider) as Arc<dyn Provider>],
+            models: vec![provider],
             tools,
             active_tool_names: tool_names,
             system_prompt: Some(compose_system_prompt(&system_prompt, &workspace)),
             session,
             agent_emitter: Some(emitter),
             before_tool_call: Some(make_guard(bot_id.clone(), bot.name.clone())),
+            after_tool_call: Some(make_after(bot_id.clone())),
             ..Default::default()
         })
         .await
@@ -688,10 +741,17 @@ pub fn session_id() -> String {
 
 /// 当前模型名，给 UI 显示。
 pub fn model_label() -> String {
-    match read_deepseek_config() {
-        Ok(c) => c.model_name,
-        Err(_) => "DeepSeek".to_string(),
-    }
+    models::default_label()
+}
+
+/// 某个 Bot 用的模型显示名。
+pub fn model_label_for(bot_id: &str) -> String {
+    let Some(bot) = bots::find(bot_id) else {
+        return models::default_label();
+    };
+    models::resolve(&bot.model_id)
+        .map(|(_, _, m)| if m.name.is_empty() { m.id } else { m.name })
+        .unwrap_or_else(|| models::default_label())
 }
 
 fn now_ms() -> i64 {

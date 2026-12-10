@@ -19,7 +19,7 @@ import {
 } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Approvals, Bots, Bridge, Groups, Tasks, type BotProfile, type Group, type TaskItem, type UiDelta } from "rpi-bot-native";
+import { Approvals, Bots, Bridge, Changes, Groups, Tasks, type BotProfile, type FileChange, type Group, type TaskItem, type UiDelta } from "rpi-bot-native";
 import { BotAvatar, BotRow } from "./src/chat/avatar";
 import { Glyph } from "./src/chat/glyphs";
 import {
@@ -37,6 +37,7 @@ import {
   UserBubble,
 } from "./src/chat/parts";
 import { GroupEditor } from "./src/chat/group-editor";
+import { ChangesPanel } from "./src/chat/changes-panel";
 import { TaskPanel } from "./src/chat/task-panel";
 import { SettingsScreen } from "./src/chat/settings";
 
@@ -120,6 +121,9 @@ function App() {
   const tasks = signal<TaskItem[]>([]);
   /** 面板是否收起（宽屏时用户手动关掉）。 */
   const tasksHidden = signal(false);
+  /** 文件改动列表。 */
+  const fileChanges = signal<FileChange[]>([]);
+  const changesHidden = signal(false);
   const histories = signal<Histories>({});
   const draft = signal("");
   const modelName = signal(Bridge.modelLabel());
@@ -281,6 +285,12 @@ function App() {
       } else if (d.kind === "speaker") {
         // 群聊里轮到某个 Bot 发言：把当前 live 消息的说话人切过去。
         liveSpeaker.set(d.text);
+      } else if (d.kind === "changes") {
+        try {
+          fileChanges.set(JSON.parse(d.detail) as FileChange[]);
+        } catch {
+          // 解析失败忽略
+        }
       } else if (d.kind === "tasks") {
         try {
           tasks.set(JSON.parse(d.detail) as TaskItem[]);
@@ -415,6 +425,8 @@ function App() {
     following.set(true);
     tasks.set(Tasks.list(id));
     tasksHidden.set(false);
+    fileChanges.set(Changes.list(id));
+    changesHidden.set(false);
   };
 
   const switchGroup = (id: string) => {
@@ -425,14 +437,19 @@ function App() {
     following.set(true);
     tasks.set(Tasks.list(id));
     tasksHidden.set(false);
+    fileChanges.set(Changes.list(id));
+    changesHidden.set(false);
   };
 
   const newChat = () => {
     if (running()) return;
     setMessages([]);
     Tasks.clear(sessionKey());
+    Changes.clear(sessionKey());
     tasks.set([]);
     tasksHidden.set(false);
+    fileChanges.set([]);
+    changesHidden.set(false);
     drawer.set(false);
   };
 
@@ -1074,6 +1091,13 @@ function App() {
             {chat()}
             <If when={wide() && !tasksHidden() && tasks().length > 0}>
               <TaskPanel tasks={tasks()} onClose={() => tasksHidden.set(true)} />
+            </If>
+            <If when={wide() && !changesHidden() && fileChanges().length > 0}>
+              <ChangesPanel
+                sessionId={sessionKey()}
+                changes={fileChanges()}
+                onClose={() => changesHidden.set(true)}
+              />
             </If>
             <If when={!wide() && drawer()}>
               <View

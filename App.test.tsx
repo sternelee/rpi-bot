@@ -284,19 +284,19 @@ test("Bot 新建：自定义配色 + 删 Bot 清群引用", async () => {
   const before = Bots.list().length;
 
   // 新建，指定配色 5
-  const b = Bots.create("测试助手", "专门跑测试", "你是测试助手。", 5);
+  const b = Bots.create("测试助手", "专门跑测试", "你是测试助手。", 5, "");
   expect(b.name).toBe("测试助手");
   expect(b.color).toBe(5);
   expect(b.systemPrompt).toBe("你是测试助手。");
   expect(Bots.list().length).toBe(before + 1);
 
   // 改配色
-  const updated = Bots.update(b.id, "测试助手改名", "改过的说明", "新提示词", 2);
+  const updated = Bots.update(b.id, "测试助手改名", "改过的说明", "新提示词", 2, "");
   expect(updated.name).toBe("测试助手改名");
   expect(updated.color).toBe(2);
 
   // 传 -1 表示不改配色
-  const kept = Bots.update(b.id, "再改一次", "", "", -1);
+  const kept = Bots.update(b.id, "再改一次", "", "", -1, "");
   expect(kept.color).toBe(2);
 
   // 建一个群把这个 Bot 拉进去
@@ -318,7 +318,7 @@ test("Bot 新建：自定义配色 + 删 Bot 清群引用", async () => {
 test("删 Bot 后群成员清空则群一起删掉", async () => {
   const { Bots, Groups } = await import("rpi-bot-native");
 
-  const b = Bots.create("独占助手", "", "", 3);
+  const b = Bots.create("独占助手", "", "", 3, "");
   const g = Groups.create("只有它的群", [b.id]);
 
   Bots.remove(b.id);
@@ -326,3 +326,63 @@ test("删 Bot 后群成员清空则群一起删掉", async () => {
   // 群成员被清空，群本身也应该没了
   expect(Groups.list().some((x) => x.id === g.id)).toBe(false);
 }, 60000);
+
+test("模型选择：列出可用模型 + 按 Bot 指定", async () => {
+  const { Bots, Models } = await import("rpi-bot-native");
+
+  const list = Models.list();
+  console.log("=== MODELS ===", list.length, JSON.stringify(list.slice(0, 3)));
+  expect(list.length).toBeGreaterThan(0);
+
+  // 每项都有 provider/model 格式的 id
+  expect(list.every((m) => m.id.includes("/"))).toBe(true);
+
+  // 默认标签非空
+  expect(Models.defaultLabel().length).toBeGreaterThan(0);
+
+  // 建一个指定模型的 Bot
+  const target = list[0];
+  const b = Bots.create("模型测试", "", "", 0, target.id);
+  expect(b.modelId).toBe(target.id);
+
+  // 改模型
+  const second = list[1] ?? list[0];
+  const updated = Bots.update(b.id, "", "", "", -1, second.id);
+  expect(updated.modelId).toBe(second.id);
+
+  // 清空 = 用默认
+  const back = Bots.update(b.id, "", "", "", -1, "");
+  expect(back.modelId).toBe("");
+
+  Bots.remove(b.id);
+}, 60000);
+
+test("文件改动：记录 diff 并能撤回", async () => {
+  const { Bridge, Changes } = await import("rpi-bot-native");
+
+  Bridge.selectGroup("");
+  Bridge.selectBot("coder");
+  Changes.clear("coder");
+
+  const name = `change-test-${Date.now()}.txt`;
+
+  // 让 Bot 写一个文件
+  await Bridge.send(`用 write 工具在工作目录写 ${name}，内容是 "line-one"`);
+
+  let list = Changes.list("coder");
+  console.log("=== CHANGES after write ===", JSON.stringify(list.map((c) => ({ p: c.path, created: c.created }))));
+  expect(list.length).toBeGreaterThan(0);
+
+  const created = list.find((c) => c.path.includes(name));
+  expect(created).toBeTruthy();
+  expect(created!.created).toBe(true);
+  expect(created!.after).toContain("line-one");
+
+  // 撤回：文件应该被删掉
+  const reverted = Changes.revert("coder", created!.id);
+  expect(reverted).toContain(name);
+  expect(Changes.list("coder").some((c) => c.id === created!.id)).toBe(false);
+
+  // 把路径打到日志，外层 bash 检查文件是否真的没了
+  console.log("=== REVERTED PATH ===", reverted);
+}, 180000);

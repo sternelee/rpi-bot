@@ -113,6 +113,7 @@ pub fn create(
     subtitle: String,
     system_prompt: String,
     color: Option<u32>,
+    model_id: String,
 ) -> Result<BotProfile, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -136,7 +137,7 @@ pub fn create(
         },
         color: color.unwrap_or((list.len() as u32) % 8) % 8,
         system_prompt,
-        model_id: String::new(),
+        model_id,
     };
     list.push(bot.clone());
     save_all(&list)?;
@@ -150,6 +151,7 @@ pub fn update(
     subtitle: String,
     system_prompt: String,
     color: Option<u32>,
+    model_id: String,
 ) -> Result<BotProfile, String> {
     let mut list = load_all();
     let idx = list
@@ -164,6 +166,8 @@ pub fn update(
     if let Some(c) = color {
         list[idx].color = c % 8;
     }
+    // 空字符串表示「用默认」，非空就换成指定的。
+    list[idx].model_id = model_id;
     let bot = list[idx].clone();
     save_all(&list)?;
     Ok(bot)
