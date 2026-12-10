@@ -1119,6 +1119,7 @@ function App() {
         }
       >
         <SettingsScreen
+          wide={wide()}
           onClose={() => {
             settings.set(false);
             botList.set(Bots.list());

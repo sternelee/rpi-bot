@@ -17,6 +17,39 @@ test("空状态：Bot 名 + 建议卡", async () => {
  * 不能只看整个屏幕 —— 那样会匹配到我们自己写的 prompt，造成假通过。
  * 这里用「发送后新增的文本」作为助手输出。
  */
+/**
+ * 清掉之前测试失败留下的残留。
+ *
+ * 测试中途失败时走不到清理代码，群和 Bot 会堆在 ~/.rpi-bot 里，
+ * 下次跑测试时干扰断言。
+ */
+async function cleanupLeftovers() {
+  const { Bots, Groups } = await import("rpi-bot-native");
+  for (const g of Groups.list()) {
+    if (
+      g.name.startsWith("续跑测试") ||
+      g.name.startsWith("任务归属") ||
+      g.name.startsWith("审批测试") ||
+      g.name.startsWith("清理测试") ||
+      g.name.startsWith("只有它")
+    ) {
+      Groups.remove(g.id);
+    }
+  }
+  for (const b of Bots.list()) {
+    if (
+      b.name.startsWith("群任务") ||
+      b.name.startsWith("任务测试") ||
+      b.name.startsWith("审批测试") ||
+      b.name.startsWith("模型测试") ||
+      b.name.startsWith("测试助手") ||
+      b.name.startsWith("独占助手")
+    ) {
+      Bots.remove(b.id);
+    }
+  }
+}
+
 async function ask(app: any, prompt: string, ms = 120000) {
   await app.type("给 研究员 发消息", prompt);
   await app.press("发送");
@@ -171,6 +204,7 @@ test("建群：创建 / 改成员 / 删除", async () => {
 test("群聊审批：归属正确 + 这一轮停下", async () => {
   const { Approvals, Bridge, Groups } = await import("rpi-bot-native");
 
+  await cleanupLeftovers();
   // 清掉历史审批，避免干扰
   Approvals.reset();
 
@@ -397,6 +431,7 @@ test("文件改动：记录 diff 并能撤回", async () => {
 test("群聊批准后继续整轮：后面的 Bot 自动接上", async () => {
   const { Approvals, Bridge, Groups, Tasks } = await import("rpi-bot-native");
 
+  await cleanupLeftovers();
   Approvals.reset();
 
   // 建一个两 Bot 的群：开发（会跑危险命令）+ 小管家（后面接上）
@@ -492,6 +527,7 @@ test("记忆：三层隔离与可见性", async () => {
 test("群聊任务：按 Bot 归属", async () => {
   const { Bridge, Groups, Tasks } = await import("rpi-bot-native");
 
+  await cleanupLeftovers();
   const { Bots } = await import("rpi-bot-native");
   const b1 = Bots.create("群任务甲", "", "严格按用户指令调用工具。", 4, "");
   const b2 = Bots.create("群任务乙", "", "严格按用户指令调用工具。", 5, "");

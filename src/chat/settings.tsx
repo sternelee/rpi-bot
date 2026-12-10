@@ -1,102 +1,255 @@
-// 设置页：模型、Bot 管理、关于。对齐 pibot.space 的分区式设置。
+// 设置页：全页布局 + 分段标签 + 卡片网格，对齐 pibot.space 的「连接」页。
+//
+// 四段：Bot / 模型 / MCP / 记忆。
+// 每段是一组卡片，不是滚动列表——宽屏时两列，窄屏一列。
 import { Scroll, signal, Text, token, View } from "nsh";
-import { Input } from "nsh/base";
-import { Bots, Bridge, Mcp, Memories, Models, type BotProfile, type McpServerInfo, type MemoryItem, type ModelOption } from "rpi-bot-native";
+import { Combobox, Input, type SelectItem } from "nsh/base";
+import {
+  Bots,
+  Bridge,
+  Mcp,
+  Memories,
+  Models,
+  type BotProfile,
+  type McpServerInfo,
+  type MemoryItem,
+  type ModelOption,
+} from "rpi-bot-native";
 import { botColor, BotAvatar } from "./avatar";
 import { Glyph } from "./glyphs";
 
-/** 一行设置项：标题 + 说明 + 右侧值。 */
-function Row(props: { title: string; note?: string; value?: string; onPress?: () => void }) {
+type Tab = "bots" | "models" | "mcp" | "memory";
+
+const tabs: { id: Tab; label: string }[] = [
+  { id: "bots", label: "Bot" },
+  { id: "models", label: "模型" },
+  { id: "mcp", label: "MCP" },
+  { id: "memory", label: "记忆" },
+];
+
+/** 分段控件：一个胶囊，选中项白底。 */
+function Segmented(props: {
+  items: { id: string; label: string; count?: number }[];
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        gap: 2,
+        padding: 3,
+        borderRadius: 12,
+        backgroundColor: token("muted"),
+      }}
+    >
+      <Each of={props.items} key={(i) => i.id}>
+        {(item) => {
+          const it = item();
+          const on = props.value === it.id;
+          return (
+            <View
+              onPress={() => props.onChange(it.id)}
+              role="tab"
+              accessibilityLabel={it.label}
+              accessibilityState={{ selected: on }}
+              style={{
+                flex: 1,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 5,
+                height: 32,
+                borderRadius: 9,
+                backgroundColor: on ? token("card") : "transparent",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 13,
+                  fontWeight: on ? "600" : "500",
+                  color: on ? token("foreground") : token("muted-foreground"),
+                }}
+              >
+                {it.label}
+              </Text>
+              {it.count !== undefined && it.count > 0 ? (
+                <Text
+                  style={{
+                    fontSize: 11,
+                    color: on ? token("muted-foreground") : token("muted-foreground"),
+                  }}
+                >
+                  {it.count}
+                </Text>
+              ) : null}
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
+/** 一张卡片：图标 + 标题 + 说明 + 右侧动作。 */
+function Card(props: {
+  color?: string;
+  glyph?: "brain" | "globe" | "terminal" | "file" | "check";
+  title: string;
+  note: string;
+  badge?: string;
+  badgeTone?: "on" | "off";
+  action?: string;
+  onAction?: () => void;
+  onPress?: () => void;
+  children?: any;
+}) {
   return (
     <View
       onPress={props.onPress}
       role={props.onPress ? "button" : undefined}
+      accessibilityLabel={props.title}
       style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 12,
-        paddingHorizontal: 14,
-        paddingVertical: 13,
-        minHeight: 52,
+        flexGrow: 1,
+        flexBasis: 320,
+        maxWidth: 480,
+        borderRadius: 14,
+        borderCurve: "continuous",
+        backgroundColor: token("card"),
+        borderWidth: 1,
+        borderColor: token("border"),
+        padding: 14,
+        gap: 10,
       }}
     >
-      <View style={{ flex: 1, gap: 2 }}>
-        <Text style={{ fontSize: 14.5, color: token("foreground") }}>{props.title}</Text>
-        {props.note ? (
-          <Text style={{ fontSize: 12.5, lineHeight: 17, color: token("muted-foreground") }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 11 }}>
+        <View
+          style={{
+            width: 34,
+            height: 34,
+            borderRadius: 10,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: props.color ?? token("primary"),
+          }}
+        >
+          <Glyph name={props.glyph ?? "brain"} size={17} tint="#FFFFFF" />
+        </View>
+        <View style={{ flex: 1, gap: 2 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+            <Text style={{ fontSize: 14.5, fontWeight: "600", color: token("foreground") }}>
+              {props.title}
+            </Text>
+            {props.badge ? (
+              <View
+                style={{
+                  paddingHorizontal: 7,
+                  paddingVertical: 2,
+                  borderRadius: 8,
+                  backgroundColor:
+                    props.badgeTone === "on" ? "rgba(34,197,94,0.14)" : token("muted"),
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 10.5,
+                    color: props.badgeTone === "on" ? "#16A34A" : token("muted-foreground"),
+                  }}
+                >
+                  {props.badge}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          <Text
+            style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 2 }}
+          >
             {props.note}
           </Text>
-        ) : null}
+        </View>
       </View>
-      {props.value ? (
-        <Text style={{ fontSize: 13.5, color: token("muted-foreground") }}>{props.value}</Text>
+
+      {props.children}
+
+      {props.action ? (
+        <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+          <View
+            onPress={props.onAction}
+            role="button"
+            accessibilityLabel={props.action}
+            style={{
+              height: 30,
+              paddingHorizontal: 13,
+              borderRadius: 15,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: token("muted"),
+            }}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: "500", color: token("foreground") }}>
+              {props.action}
+            </Text>
+          </View>
+        </View>
       ) : null}
-      {props.onPress ? <Glyph name="caret-down" size={13} tint={token("muted-foreground")} /> : null}
     </View>
   );
 }
 
-/** 一组设置项，白卡片包起来。 */
-function Group(props: { title: string; children: any }) {
+/** 卡片网格：宽屏两列，窄屏一列。 */
+function Grid(props: { children: any }) {
   return (
-    <View style={{ gap: 8 }}>
-      <Text
-        style={{
-          fontSize: 12,
-          fontWeight: "600",
-          color: token("muted-foreground"),
-          paddingHorizontal: 4,
-        }}
-      >
-        {props.title}
-      </Text>
-      <View
-        style={{
-          borderRadius: 14,
-          borderCurve: "continuous",
-          backgroundColor: token("card"),
-          borderWidth: 1,
-          borderColor: token("border"),
-          overflow: "hidden",
-        }}
-      >
-        {props.children}
-      </View>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+      {props.children}
     </View>
   );
-}
-
-function Divider() {
-  return <View style={{ height: 1, backgroundColor: token("border"), marginLeft: 14 }} />;
 }
 
 /** 设置页。 */
-export function SettingsScreen(props: { onClose: () => void }) {
+export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
+  const tab = signal<Tab>("bots");
+
   const bots = signal<BotProfile[]>(Bots.list());
   const current = signal(Bridge.currentBot());
+  const allModels = signal<ModelOption[]>(Models.list());
+  const mcpServers = signal<McpServerInfo[]>([]);
+  const memories = signal<MemoryItem[]>(Memories.list());
+
+  // Bot 编辑
   const editing = signal<BotProfile | null>(null);
-  /** 是否在新建（编辑弹层复用，但保存走 create）。 */
   const creating = signal(false);
   const draftName = signal("");
   const draftSubtitle = signal("");
   const draftPrompt = signal("");
   const draftColor = signal(0);
   const draftModel = signal("");
-  const allModels = signal<ModelOption[]>(Models.list());
-  const memories = signal<MemoryItem[]>(Memories.list());
-  const editingMemory = signal<string | null>(null);
-  const draftMemory = signal("");
   const error = signal("");
 
-  const modelName = Bridge.modelLabel();
-  const mcpServers = signal<McpServerInfo[]>([]);
-  // 每次进设置页重新读：MCP 连接是在建 harness 时才建立的，
-  // 启动时读一次会永远显示「未连接」。
+  // 记忆编辑
+  const editingMemory = signal<string | null>(null);
+  const draftMemory = signal("");
+
   const refreshMcp = () => mcpServers.set(Mcp.servers());
   refreshMcp();
 
+  /** 模型下拉的选项：默认 + 全部模型，按 provider 分组。 */
+  const modelItems = (): SelectItem[] => {
+    const items: SelectItem[] = [
+      { value: "", title: `默认（${Models.defaultLabel()}）`, group: "默认" },
+    ];
+    for (const m of allModels()) {
+      items.push({
+        value: m.id,
+        title: m.label,
+        group: m.provider,
+      });
+    }
+    return items;
+  };
+
   const beginEdit = (b: BotProfile) => {
     editing.set(b);
+    creating.set(false);
     draftName.set(b.name);
     draftSubtitle.set(b.subtitle);
     draftPrompt.set(b.systemPrompt);
@@ -105,19 +258,39 @@ export function SettingsScreen(props: { onClose: () => void }) {
     error.set("");
   };
 
+  const beginCreate = () => {
+    editing.set(null);
+    creating.set(true);
+    draftName.set("");
+    draftSubtitle.set("");
+    draftPrompt.set("");
+    draftModel.set("");
+    const used = new Set(bots().map((b) => b.color));
+    let c = 0;
+    while (c < 8 && used.has(c)) c++;
+    draftColor.set(c % 8);
+    error.set("");
+  };
+
   const save = () => {
-    const b = editing();
-    if (!b) return;
     try {
-      Bots.update(b.id, draftName(), draftSubtitle(), draftPrompt(), draftColor(), draftModel());
+      if (creating()) {
+        Bots.create(draftName(), draftSubtitle(), draftPrompt(), draftColor(), draftModel());
+      } else {
+        const b = editing();
+        if (!b) return;
+        Bots.update(b.id, draftName(), draftSubtitle(), draftPrompt(), draftColor(), draftModel());
+      }
       bots.set(Bots.list());
       editing.set(null);
+      creating.set(false);
+      error.set("");
     } catch (e) {
       error.set(String(e));
     }
   };
 
-  const remove = (b: BotProfile) => {
+  const removeBot = (b: BotProfile) => {
     try {
       Bots.remove(b.id);
       const next = Bots.list();
@@ -132,34 +305,7 @@ export function SettingsScreen(props: { onClose: () => void }) {
     }
   };
 
-  /** 新建：开一个空白编辑器，保存时才真正建。 */
-  const addBot = () => {
-    editing.set(null);
-    creating.set(true);
-    draftName.set("");
-    draftSubtitle.set("");
-    draftPrompt.set("");
-    draftModel.set("");
-    // 挑一个还没被占用的配色
-    const used = new Set(bots().map((b) => b.color));
-    let c = 0;
-    while (c < 8 && used.has(c)) c++;
-    draftColor.set(c % 8);
-    error.set("");
-  };
-
-  /** 新建时保存。 */
-  const createBot = () => {
-    try {
-      const b = Bots.create(draftName(), draftSubtitle(), draftPrompt(), draftColor(), draftModel());
-      bots.set(Bots.list());
-      creating.set(false);
-      // 建完直接进编辑态，方便继续调
-      beginEdit(b);
-    } catch (e) {
-      error.set(String(e));
-    }
-  };
+  const editorOpen = () => editing() !== null || creating();
 
   return (
     <View style={{ flex: 1, backgroundColor: token("background") }}>
@@ -169,11 +315,9 @@ export function SettingsScreen(props: { onClose: () => void }) {
           flexDirection: "row",
           alignItems: "center",
           gap: 10,
-          paddingHorizontal: 14,
+          paddingHorizontal: 18,
           paddingTop: "env(safe-area-inset-top)",
-          paddingBottom: 10,
-          borderBottomWidth: 1,
-          borderBottomColor: token("border"),
+          paddingBottom: 12,
         }}
       >
         <View
@@ -192,265 +336,298 @@ export function SettingsScreen(props: { onClose: () => void }) {
             <Glyph name="caret-down" size={18} tint={token("foreground")} />
           </View>
         </View>
-        <Text style={{ fontSize: 17, fontWeight: "600", color: token("foreground") }}>设置</Text>
-      </View>
-
-      <Scroll style={{ flex: 1 }} contentClass="p-4 gap-5">
-        {/* 模型 */}
-        <Group title="模型">
-          <Row title="当前模型" note="来自 ~/.rpi/agent/models.json" value={modelName} />
-          <Divider />
-          <Row title="服务商" value="DeepSeek" />
-        </Group>
-
-        {/* Bot 管理 */}
-        <Group title="Bot">
-          <Each of={bots()} key={(b) => b.id}>
-            {(item) => {
-              const b = item();
-              return (
-                <View>
-                  <View
-                    onPress={() => beginEdit(b)}
-                    role="button"
-                    accessibilityLabel={b.name}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 11,
-                      paddingHorizontal: 14,
-                      paddingVertical: 11,
-                    }}
-                  >
-                    <BotAvatar color={b.color} size={34} />
-                    <View style={{ flex: 1, gap: 1 }}>
-                      <Text style={{ fontSize: 14.5, fontWeight: "500", color: token("foreground") }}>
-                        {b.name}
-                      </Text>
-                      <Text
-                        style={{ fontSize: 12.5, color: token("muted-foreground"), numberOfLines: 1 }}
-                      >
-                        {b.subtitle}
-                        {b.modelId ? ` · ${b.modelId.split("/").pop()}` : ""}
-                      </Text>
-                    </View>
-                    <Glyph name="caret-down" size={13} tint={token("muted-foreground")} />
-                  </View>
-                  <Divider />
-                </View>
-              );
-            }}
-          </Each>
+        <Text style={{ flex: 1, fontSize: 18, fontWeight: "600", color: token("foreground") }}>
+          设置
+        </Text>
+        <If when={tab() === "bots"}>
           <View
-            onPress={addBot}
+            onPress={beginCreate}
             role="button"
             accessibilityLabel="新建 Bot"
             style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: 8,
+              gap: 6,
+              height: 32,
               paddingHorizontal: 14,
-              paddingVertical: 13,
+              borderRadius: 16,
+              backgroundColor: token("primary"),
             }}
           >
-            <Glyph name="plus" size={15} tint={token("primary")} />
-            <Text style={{ fontSize: 14.5, color: token("primary") }}>新建 Bot</Text>
+            <Glyph name="plus" size={13} tint={token("primary-foreground")} />
+            <Text
+              style={{ fontSize: 13, fontWeight: "600", color: token("primary-foreground") }}
+            >
+              新建
+            </Text>
           </View>
-        </Group>
+        </If>
+      </View>
 
-        {/* 工具 */}
-        <Group title="工具">
-          <Row title="工作目录" note="Bot 只能在这里读写文件和跑命令" value={Bridge.workspace()} />
-          <Divider />
-          <Row title="可用工具" value="read · write · edit · bash" />
-        </Group>
+      {/* 分段标签 */}
+      <View style={{ paddingHorizontal: 18, paddingBottom: 14 }}>
+        <Segmented
+          items={tabs.map((t) => ({
+            id: t.id,
+            label: t.label,
+            count:
+              t.id === "bots"
+                ? bots().length
+                : t.id === "models"
+                  ? allModels().length
+                  : t.id === "mcp"
+                    ? mcpServers().length
+                    : memories().length,
+          }))}
+          value={tab()}
+          onChange={(id) => tab.set(id as Tab)}
+        />
+      </View>
 
-        {/* 记忆 */}
-        <Group title="记忆">
-          <If
-            when={memories().length > 0}
-            else={<Row title="还没有记忆" note="Bot 会在对话中记下要紧的事" />}
-          >
-            <Each of={memories()} key={(m) => m.id}>
+      <Scroll style={{ flex: 1 }} contentClass="px-5 pb-6">
+        {/* Bot */}
+        <If when={tab() === "bots"}>
+          <Grid>
+            <Each of={bots()} key={(b) => b.id}>
               {(item) => {
-                const m = item();
-                const editing = editingMemory() === m.id;
-                const scopeLabel =
-                  m.scope === "user" ? "用户" : m.scope === "bot" ? "Bot" : "项目";
+                const b = item();
+                const modelLabel = b.modelId
+                  ? (allModels().find((m) => m.id === b.modelId)?.label ?? b.modelId)
+                  : `默认（${Models.defaultLabel()}）`;
                 return (
-                  <View>
-                    <View
-                      style={{
-                        paddingHorizontal: 14,
-                        paddingVertical: 10,
-                        gap: 6,
-                      }}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <View
-                          style={{
-                            paddingHorizontal: 7,
-                            paddingVertical: 2,
-                            borderRadius: 8,
-                            backgroundColor: token("muted"),
-                          }}
-                        >
-                          <Text style={{ fontSize: 10.5, color: token("muted-foreground") }}>
-                            {scopeLabel}
-                          </Text>
-                        </View>
-                        <Text
-                          style={{
-                            flex: 1,
-                            fontSize: 11,
-                            color: token("muted-foreground"),
-                          }}
-                        >
-                          {m.owner || "—"}
-                        </Text>
-                        <View
-                          onPress={() => {
-                            editingMemory.set(editing ? null : m.id);
-                            draftMemory.set(m.text);
-                          }}
-                          role="button"
-                          accessibilityLabel="编辑记忆"
-                          style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center" }}
-                        >
-                          <Glyph name="caret-down" size={12} tint={token("muted-foreground")} />
-                        </View>
-                        <View
-                          onPress={() => {
-                            Memories.remove(m.id);
-                            memories.set(Memories.list());
-                          }}
-                          role="button"
-                          accessibilityLabel="删除记忆"
-                          style={{ width: 24, height: 24, alignItems: "center", justifyContent: "center" }}
-                        >
-                          <Glyph name="close" size={12} tint={token("destructive")} />
-                        </View>
-                      </View>
-
-                      <If
-                        when={editing}
-                        else={
-                          <Text style={{ fontSize: 13.5, lineHeight: 19, color: token("foreground") }}>
-                            {m.text}
-                          </Text>
-                        }
-                      >
-                        <View style={{ gap: 6 }}>
-                          <Input
-                            value={draftMemory()}
-                            onChange={({ value }) => draftMemory.set(value)}
-                            multiline
-                            style={{
-                              height: 60,
-                              fontSize: 13.5,
-                              lineHeight: 19,
-                              color: token("foreground"),
-                              paddingHorizontal: 9,
-                              paddingVertical: 7,
-                              borderRadius: 8,
-                              backgroundColor: token("muted"),
-                            }}
-                          />
-                          <View style={{ flexDirection: "row", gap: 6, justifyContent: "flex-end" }}>
-                            <View
-                              onPress={() => editingMemory.set(null)}
-                              role="button"
-                              accessibilityLabel="取消编辑"
-                              style={{
-                                height: 28,
-                                paddingHorizontal: 12,
-                                borderRadius: 14,
-                                alignItems: "center",
-                                justifyContent: "center",
-                                backgroundColor: token("muted"),
-                              }}
-                            >
-                              <Text style={{ fontSize: 12, color: token("foreground") }}>取消</Text>
-                            </View>
-                            <View
-                              onPress={() => {
-                                Memories.update(m.id, draftMemory());
-                                memories.set(Memories.list());
-                                editingMemory.set(null);
-                              }}
-                              role="button"
-                              accessibilityLabel="保存记忆"
-                              style={{
-                                height: 28,
-                                paddingHorizontal: 14,
-                                borderRadius: 14,
-                                alignItems: "center",
-                                justifyContent: "center",
-                                backgroundColor: token("primary"),
-                              }}
-                            >
-                              <Text
-                                style={{
-                                  fontSize: 12,
-                                  fontWeight: "600",
-                                  color: token("primary-foreground"),
-                                }}
-                              >
-                                保存
-                              </Text>
-                            </View>
-                          </View>
-                        </View>
-                      </If>
-                    </View>
-                    <Divider />
-                  </View>
+                  <Card
+                    color={botColor(b.color)}
+                    glyph="brain"
+                    title={b.name}
+                    note={b.subtitle}
+                    badge={modelLabel}
+                    onPress={() => beginEdit(b)}
+                    action="编辑"
+                    onAction={() => beginEdit(b)}
+                  />
                 );
               }}
             </Each>
-          </If>
-        </Group>
+          </Grid>
+        </If>
+
+        {/* 模型 */}
+        <If when={tab() === "models"}>
+          <View style={{ gap: 10 }}>
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
+              来自 ~/.rpi/agent/models.json。每个 Bot 可以在自己的设置里选一个。
+            </Text>
+            <Grid>
+              <Each of={allModels()} key={(m) => m.id}>
+                {(item) => {
+                  const m = item();
+                  const usedBy = bots().filter((b) => b.modelId === m.id).length;
+                  return (
+                    <Card
+                      color={token("primary")}
+                      glyph="globe"
+                      title={m.label}
+                      note={`${m.provider}${m.context > 0 ? ` · ${Math.round(m.context / 1000)}K` : ""}`}
+                      badge={usedBy > 0 ? `${usedBy} 个 Bot 在用` : undefined}
+                      badgeTone={usedBy > 0 ? "on" : "off"}
+                    />
+                  );
+                }}
+              </Each>
+            </Grid>
+          </View>
+        </If>
 
         {/* MCP */}
-        <Group title="MCP">
-          <If
-            when={mcpServers().length > 0}
-            else={<Row title="没有配置 MCP server" note="在 ~/.rpi-bot/mcp.json 里加 servers" />}
-          >
-            <Each of={mcpServers()} key={(s) => s.name}>
-              {(item) => {
-                const s = item();
-                return (
-                  <View>
-                    <Row
-                      title={s.name}
-                      note={s.connected ? `${s.toolCount} 个工具` : "未连接"}
-                      value={s.connected ? "已连接" : "—"}
-                    />
-                    <Divider />
-                  </View>
-                );
-              }}
-            </Each>
-          </If>
-        </Group>
+        <If when={tab() === "mcp"}>
+          <View style={{ gap: 10 }}>
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
+              读 ~/.rpi-bot/mcp.json、~/.perch/mcp.json、~/.cursor/mcp.json。
+              连上后它的工具会出现在 Bot 的工具列表里。
+            </Text>
+            <If
+              when={mcpServers().length > 0}
+              else={
+                <Grid>
+                  <Card
+                    color={token("muted-foreground")}
+                    glyph="terminal"
+                    title="没有配置 MCP server"
+                    note="在 ~/.rpi-bot/mcp.json 里加 servers 字段"
+                  />
+                </Grid>
+              }
+            >
+              <Grid>
+                <Each of={mcpServers()} key={(s) => s.name}>
+                  {(item) => {
+                    const s = item();
+                    return (
+                      <Card
+                        color={s.connected ? "#12B886" : token("muted-foreground")}
+                        glyph="terminal"
+                        title={s.name}
+                        note={
+                          s.connected ? `${s.toolCount} 个工具可用` : "未连接（下次建会话时重试）"
+                        }
+                        badge={s.connected ? "已连接" : "未连接"}
+                        badgeTone={s.connected ? "on" : "off"}
+                      />
+                    );
+                  }}
+                </Each>
+              </Grid>
+            </If>
+          </View>
+        </If>
 
-        {/* 关于 */}
-        <Group title="关于">
-          <Row title="rpi-bot" note="本地运行的 Agent，基于 rpi + nsh" value="1.0.0" />
-          <Divider />
-          <Row title="会话存储" note="~/Library/Caches 下的临时目录" />
-        </Group>
+        {/* 记忆 */}
+        <If when={tab() === "memory"}>
+          <View style={{ gap: 10 }}>
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
+              三层：用户（跨 Bot 共享）、Bot（角色经验）、项目（群或项目）。
+              Bot 会在对话里自己记，你也可以在这里改和删。
+            </Text>
+            <If
+              when={memories().length > 0}
+              else={
+                <Grid>
+                  <Card
+                    color={token("muted-foreground")}
+                    glyph="file"
+                    title="还没有记忆"
+                    note="Bot 会在对话中记下要紧的事"
+                  />
+                </Grid>
+              }
+            >
+              <Grid>
+                <Each of={memories()} key={(m) => m.id}>
+                  {(item) => {
+                    const m = item();
+                    const isEditing = editingMemory() === m.id;
+                    const scopeLabel =
+                      m.scope === "user" ? "用户" : m.scope === "bot" ? "Bot" : "项目";
+                    return (
+                      <Card
+                        color={
+                          m.scope === "user"
+                            ? "#7C5CFF"
+                            : m.scope === "bot"
+                              ? "#2E7BF6"
+                              : "#12B886"
+                        }
+                        glyph="file"
+                        title={scopeLabel}
+                        note={m.owner || "全局"}
+                        action={isEditing ? "取消" : "编辑"}
+                        onAction={() => {
+                          editingMemory.set(isEditing ? null : m.id);
+                          draftMemory.set(m.text);
+                        }}
+                      >
+                        <If
+                          when={isEditing}
+                          else={
+                            <Text
+                              style={{
+                                fontSize: 13.5,
+                                lineHeight: 19,
+                                color: token("foreground"),
+                              }}
+                            >
+                              {m.text}
+                            </Text>
+                          }
+                        >
+                          <View style={{ gap: 6 }}>
+                            <Input
+                              value={draftMemory()}
+                              onChange={({ value }) => draftMemory.set(value)}
+                              multiline
+                              style={{
+                                height: 64,
+                                fontSize: 13.5,
+                                lineHeight: 19,
+                                color: token("foreground"),
+                                paddingHorizontal: 9,
+                                paddingVertical: 7,
+                                borderRadius: 8,
+                                backgroundColor: token("muted"),
+                              }}
+                            />
+                            <View
+                              style={{ flexDirection: "row", gap: 6, justifyContent: "flex-end" }}
+                            >
+                              <View
+                                onPress={() => {
+                                  Memories.remove(m.id);
+                                  memories.set(Memories.list());
+                                  editingMemory.set(null);
+                                }}
+                                role="button"
+                                accessibilityLabel="删除记忆"
+                                style={{
+                                  height: 28,
+                                  paddingHorizontal: 12,
+                                  borderRadius: 14,
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  backgroundColor: token("muted"),
+                                }}
+                              >
+                                <Text style={{ fontSize: 12, color: token("destructive") }}>
+                                  删除
+                                </Text>
+                              </View>
+                              <View
+                                onPress={() => {
+                                  Memories.update(m.id, draftMemory());
+                                  memories.set(Memories.list());
+                                  editingMemory.set(null);
+                                }}
+                                role="button"
+                                accessibilityLabel="保存记忆"
+                                style={{
+                                  height: 28,
+                                  paddingHorizontal: 14,
+                                  borderRadius: 14,
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  backgroundColor: token("primary"),
+                                }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 12,
+                                    fontWeight: "600",
+                                    color: token("primary-foreground"),
+                                  }}
+                                >
+                                  保存
+                                </Text>
+                              </View>
+                            </View>
+                          </View>
+                        </If>
+                      </Card>
+                    );
+                  }}
+                </Each>
+              </Grid>
+            </If>
+          </View>
+        </If>
 
         {error().length > 0 ? (
-          <Text style={{ fontSize: 13, color: token("destructive"), paddingHorizontal: 4 }}>
+          <Text style={{ fontSize: 13, color: token("destructive"), paddingTop: 12 }}>
             {error()}
           </Text>
         ) : null}
       </Scroll>
 
-      {/* 编辑弹层 */}
-      <If when={editing() !== null || creating()}>
+      {/* Bot 编辑弹层 */}
+      <If when={editorOpen()}>
         <View
           style={{
             position: "absolute",
@@ -458,16 +635,26 @@ export function SettingsScreen(props: { onClose: () => void }) {
             left: 0,
             right: 0,
             bottom: 0,
-            backgroundColor: "rgba(0,0,0,0.35)",
+            backgroundColor: "rgba(0,0,0,0.4)",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
           }}
-          onPress={() => editing.set(null)}
+          onPress={() => {
+            editing.set(null);
+            creating.set(false);
+          }}
         />
         <View
           style={{
             position: "absolute",
-            left: 12,
-            right: 12,
-            bottom: 12,
+            left: props.wide ? "50%" : 12,
+            right: props.wide ? undefined : 12,
+            top: props.wide ? "50%" : undefined,
+            bottom: props.wide ? undefined : 12,
+            width: props.wide ? 460 : undefined,
+            transform: props.wide ? "translate(-50%, -50%)" : undefined,
+            maxHeight: "88%",
             borderRadius: 18,
             borderCurve: "continuous",
             backgroundColor: token("card"),
@@ -478,179 +665,142 @@ export function SettingsScreen(props: { onClose: () => void }) {
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-            <BotAvatar color={draftColor()} size={30} />
+            <BotAvatar color={draftColor()} size={32} />
             <Text style={{ flex: 1, fontSize: 16, fontWeight: "600", color: token("foreground") }}>
               {creating() ? "新建 Bot" : "编辑 Bot"}
             </Text>
-          </View>
-
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>名字</Text>
-            <Input
-              value={draftName()}
-              onChange={({ value }) => draftName.set(value)}
-              placeholder="研究员"
-              style={{
-                height: 40,
-                fontSize: 14.5,
-                color: token("foreground"),
-                placeholderColor: token("muted-foreground"),
-                paddingHorizontal: 10,
-                borderRadius: 10,
-                backgroundColor: token("muted"),
+            <View
+              onPress={() => {
+                editing.set(null);
+                creating.set(false);
               }}
-            />
-          </View>
-
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>一句话说明</Text>
-            <Input
-              value={draftSubtitle()}
-              onChange={({ value }) => draftSubtitle.set(value)}
-              placeholder="把好奇变成答案"
-              style={{
-                height: 40,
-                fontSize: 14.5,
-                color: token("foreground"),
-                placeholderColor: token("muted-foreground"),
-                paddingHorizontal: 10,
-                borderRadius: 10,
-                backgroundColor: token("muted"),
-              }}
-            />
-          </View>
-
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>配色</Text>
-            <View style={{ flexDirection: "row", gap: 8 }}>
-              <Each of={[0, 1, 2, 3, 4, 5, 6, 7]}>
-                {(item) => {
-                  const c = item();
-                  const picked = draftColor() === c;
-                  return (
-                    <View
-                      onPress={() => draftColor.set(c)}
-                      role="button"
-                      accessibilityLabel={`配色 ${c + 1}`}
-                      accessibilityState={{ selected: picked }}
-                      style={{
-                        width: 30,
-                        height: 30,
-                        borderRadius: 15,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: botColor(c),
-                        borderWidth: picked ? 2.5 : 0,
-                        borderColor: token("foreground"),
-                      }}
-                    >
-                      {picked ? <Glyph name="check" size={13} tint="#FFFFFF" /> : null}
-                    </View>
-                  );
-                }}
-              </Each>
+              role="button"
+              accessibilityLabel="关闭"
+              style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center" }}
+            >
+              <Glyph name="close" size={14} tint={token("muted-foreground")} />
             </View>
           </View>
 
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
-              模型（留空用默认：{Models.defaultLabel()}）
-            </Text>
-            <View
-              style={{
-                borderRadius: 10,
-                backgroundColor: token("muted"),
-                padding: 4,
-                maxHeight: 168,
-              }}
-            >
-              <Scroll style={{ maxHeight: 160 }} contentClass="gap-1">
-                <View
-                  onPress={() => draftModel.set("")}
-                  role="button"
-                  accessibilityLabel="默认模型"
-                  accessibilityState={{ selected: draftModel() === "" }}
-                  style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 8,
-                    borderRadius: 8,
-                    backgroundColor:
-                      draftModel() === "" ? token("secondary") : "transparent",
-                  }}
-                >
-                  <Text style={{ fontSize: 13, color: token("foreground") }}>
-                    默认（{Models.defaultLabel()}）
-                  </Text>
-                </View>
-                <Each of={allModels()} key={(m) => m.id}>
+          <Scroll style={{ maxHeight: 480 }} contentClass="gap-3">
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>名字</Text>
+              <Input
+                value={draftName()}
+                onChange={({ value }) => draftName.set(value)}
+                placeholder="研究员"
+                style={{
+                  height: 38,
+                  fontSize: 14,
+                  color: token("foreground"),
+                  placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
+                }}
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>一句话说明</Text>
+              <Input
+                value={draftSubtitle()}
+                onChange={({ value }) => draftSubtitle.set(value)}
+                placeholder="把好奇变成答案"
+                style={{
+                  height: 38,
+                  fontSize: 14,
+                  color: token("foreground"),
+                  placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
+                }}
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>模型</Text>
+              <Combobox
+                items={modelItems()}
+                value={[draftModel()]}
+                onChange={({ value }) => draftModel.set(value[0] ?? "")}
+                placeholder="选一个模型"
+                accessibilityLabel="模型"
+                cleanable
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>配色</Text>
+              <View style={{ flexDirection: "row", gap: 7 }}>
+                <Each of={[0, 1, 2, 3, 4, 5, 6, 7]}>
                   {(item) => {
-                    const m = item();
-                    const picked = draftModel() === m.id;
+                    const c = item();
+                    const picked = draftColor() === c;
                     return (
                       <View
-                        onPress={() => draftModel.set(m.id)}
+                        onPress={() => draftColor.set(c)}
                         role="button"
-                        accessibilityLabel={m.label}
+                        accessibilityLabel={`配色 ${c + 1}`}
                         accessibilityState={{ selected: picked }}
                         style={{
-                          paddingHorizontal: 10,
-                          paddingVertical: 8,
-                          borderRadius: 8,
-                          backgroundColor: picked ? token("secondary") : "transparent",
+                          width: 28,
+                          height: 28,
+                          borderRadius: 14,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          backgroundColor: botColor(c),
+                          borderWidth: picked ? 2.5 : 0,
+                          borderColor: token("foreground"),
                         }}
                       >
-                        <Text style={{ fontSize: 13, color: token("foreground") }}>
-                          {m.label}
-                        </Text>
-                        <Text style={{ fontSize: 11, color: token("muted-foreground") }}>
-                          {m.provider}
-                          {m.context > 0 ? ` · ${Math.round(m.context / 1000)}K` : ""}
-                        </Text>
+                        {picked ? <Glyph name="check" size={12} tint="#FFFFFF" /> : null}
                       </View>
                     );
                   }}
                 </Each>
-              </Scroll>
+              </View>
             </View>
-          </View>
 
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 12, color: token("muted-foreground") }}>系统提示词</Text>
-            <Input
-              value={draftPrompt()}
-              onChange={({ value }) => draftPrompt.set(value)}
-              multiline
-              placeholder="你是一位…"
-              style={{
-                height: 96,
-                fontSize: 14,
-                lineHeight: 20,
-                color: token("foreground"),
-                placeholderColor: token("muted-foreground"),
-                paddingHorizontal: 10,
-                paddingVertical: 9,
-                borderRadius: 10,
-                backgroundColor: token("muted"),
-              }}
-            />
-          </View>
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>系统提示词</Text>
+              <Input
+                value={draftPrompt()}
+                onChange={({ value }) => draftPrompt.set(value)}
+                multiline
+                placeholder="你是一位…"
+                style={{
+                  height: 88,
+                  fontSize: 13.5,
+                  lineHeight: 19,
+                  color: token("foreground"),
+                  placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
+                }}
+              />
+            </View>
+          </Scroll>
 
-          <View style={{ flexDirection: "row", gap: 8, justifyContent: "flex-end" }}>
+          <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
             <If when={!creating()}>
               <View
-                onPress={() => remove(editing()!)}
+                onPress={() => removeBot(editing()!)}
                 role="button"
-                accessibilityLabel="删除"
+                accessibilityLabel="删除 Bot"
                 style={{
-                  height: 36,
-                  paddingHorizontal: 14,
-                  borderRadius: 18,
+                  height: 34,
+                  paddingHorizontal: 13,
+                  borderRadius: 17,
                   alignItems: "center",
                   justifyContent: "center",
                   backgroundColor: token("muted"),
                 }}
               >
-                <Text style={{ fontSize: 13.5, color: token("destructive") }}>删除</Text>
+                <Text style={{ fontSize: 13, color: token("destructive") }}>删除</Text>
               </View>
             </If>
             <View style={{ flex: 1 }} />
@@ -658,35 +808,36 @@ export function SettingsScreen(props: { onClose: () => void }) {
               onPress={() => {
                 editing.set(null);
                 creating.set(false);
-                error.set("");
               }}
               role="button"
               accessibilityLabel="取消"
               style={{
-                height: 36,
+                height: 34,
                 paddingHorizontal: 14,
-                borderRadius: 18,
+                borderRadius: 17,
                 alignItems: "center",
                 justifyContent: "center",
                 backgroundColor: token("muted"),
               }}
             >
-              <Text style={{ fontSize: 13.5, color: token("foreground") }}>取消</Text>
+              <Text style={{ fontSize: 13, color: token("foreground") }}>取消</Text>
             </View>
             <View
-              onPress={() => (creating() ? createBot() : save())}
+              onPress={save}
               role="button"
               accessibilityLabel={creating() ? "创建" : "保存"}
               style={{
-                height: 36,
+                height: 34,
                 paddingHorizontal: 16,
-                borderRadius: 18,
+                borderRadius: 17,
                 alignItems: "center",
                 justifyContent: "center",
                 backgroundColor: token("primary"),
               }}
             >
-              <Text style={{ fontSize: 13.5, fontWeight: "600", color: token("primary-foreground") }}>
+              <Text
+                style={{ fontSize: 13, fontWeight: "600", color: token("primary-foreground") }}
+              >
                 {creating() ? "创建" : "保存"}
               </Text>
             </View>
