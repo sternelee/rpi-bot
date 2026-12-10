@@ -1,5 +1,6 @@
 // Bot 头像：圆形底色 + 两只眼睛，对齐 pibot.space 的视觉语言。
 import { Text, token, View } from "nsh";
+import { Glyph } from "./glyphs";
 
 /** 8 个预设色，按 Bot 的 `color` 索引。 */
 const palette = [
@@ -68,6 +69,8 @@ export function BotRow(props: {
   time?: string;
   selected: boolean;
   onPress: () => void;
+  /** 有它才显示右侧的编辑按钮（群行用）。 */
+  onEdit?: () => void;
 }) {
   return (
     <View
@@ -113,6 +116,22 @@ export function BotRow(props: {
           {props.subtitle}
         </Text>
       </View>
+      {props.onEdit ? (
+        <View
+          onPress={props.onEdit}
+          role="button"
+          accessibilityLabel={`编辑 ${props.name}`}
+          style={{
+            width: 26,
+            height: 26,
+            alignItems: "center",
+            justifyContent: "center",
+            borderRadius: 13,
+          }}
+        >
+          <Glyph name="caret-down" size={12} tint={token("muted-foreground")} />
+        </View>
+      ) : null}
     </View>
   );
 }

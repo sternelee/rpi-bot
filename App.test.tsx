@@ -127,3 +127,43 @@ test("群聊：Rust 侧多 Bot 依次回应", async () => {
   Bridge.selectGroup("");
   expect(Bridge.currentGroup()).toBe("");
 }, 240000);
+
+test("建群：创建 / 改成员 / 删除", async () => {
+  const { Groups } = await import("rpi-bot-native");
+
+  const before = Groups.list().length;
+
+  // 建一个群
+  const g = Groups.create("测试小队", ["researcher", "coder"]);
+  console.log("=== CREATED ===", JSON.stringify(g));
+  expect(g.name).toBe("测试小队");
+  expect(g.botIds.length).toBe(2);
+  expect(Groups.list().length).toBe(before + 1);
+
+  // 改成员
+  const updated = Groups.update(g.id, "测试小队改名", ["researcher", "writer", "coder"]);
+  expect(updated.name).toBe("测试小队改名");
+  expect(updated.botIds.length).toBe(3);
+
+  // 空名 / 空成员要被拒
+  let rejected = false;
+  try {
+    Groups.create("", ["researcher"]);
+  } catch {
+    rejected = true;
+  }
+  expect(rejected).toBe(true);
+
+  rejected = false;
+  try {
+    Groups.create("没有成员", []);
+  } catch {
+    rejected = true;
+  }
+  expect(rejected).toBe(true);
+
+  // 删掉
+  Groups.remove(g.id);
+  expect(Groups.list().length).toBe(before);
+  expect(Groups.list().some((x) => x.id === g.id)).toBe(false);
+}, 60000);

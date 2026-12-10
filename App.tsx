@@ -36,6 +36,7 @@ import {
   ToolCard,
   UserBubble,
 } from "./src/chat/parts";
+import { GroupEditor } from "./src/chat/group-editor";
 import { SettingsScreen } from "./src/chat/settings";
 
 type ToolState = "running" | "done" | "failed";
@@ -109,6 +110,8 @@ function App() {
     return out;
   };
   const currentGroup = signal(Bridge.currentGroup());
+  /** 群编辑器：`undefined` 关闭，`null` 新建，Group 编辑。 */
+  const groupEditor = signal<Group | null | undefined>(undefined);
   const histories = signal<Histories>({});
   const draft = signal("");
   const modelName = signal(Bridge.modelLabel());
@@ -625,6 +628,19 @@ function App() {
         >
           <Glyph name="plus" size={18} tint={token("foreground")} />
         </View>
+        <View
+          onPress={() => groupEditor.set(null)}
+          role="button"
+          accessibilityLabel="新建群"
+          style={{
+            width: 30,
+            height: 30,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Glyph name="brain" size={17} tint={token("foreground")} />
+        </View>
       </View>
 
       {/* 搜索 */}
@@ -696,6 +712,7 @@ function App() {
                   color={g.color}
                   selected={g.id === currentGroup()}
                   onPress={() => switchGroup(g.id)}
+                  onEdit={() => groupEditor.set(g)}
                 />
               );
             }}
@@ -1023,6 +1040,18 @@ function App() {
             settings.set(false);
             botList.set(Bots.list());
             currentBot.set(Bridge.currentBot());
+          }}
+        />
+      </If>
+
+      <If when={groupEditor() !== undefined}>
+        <GroupEditor
+          bots={botList()}
+          editing={groupEditor() ?? null}
+          onClose={() => groupEditor.set(undefined)}
+          onSaved={() => {
+            groupEditor.set(undefined);
+            groupList.set(Groups.list());
           }}
         />
       </If>
