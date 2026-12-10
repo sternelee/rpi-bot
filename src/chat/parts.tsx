@@ -1,0 +1,311 @@
+// 聊天界面的可复用部件：气泡、工具卡、思考块、错误行。
+import { Text, token, View } from "nsh";
+import { Glyph, type GlyphName } from "./glyphs";
+
+/** 一个转圈的加载环（用内置 spin keyframes）。 */
+export function Spinner(props: { size?: number; tint?: string }) {
+  const size = props.size ?? 14;
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        borderWidth: 2,
+        borderColor: token("border"),
+        borderTopColor: props.tint ?? token("primary"),
+        animationName: "spin",
+        animationDuration: 800,
+        animationTimingFunction: "linear",
+        animationIterationCount: "infinite",
+      }}
+    />
+  );
+}
+
+/** 流式输出时的光标，原生脉冲。 */
+export function Caret() {
+  return (
+    <View
+      style={{
+        width: 8,
+        height: 16,
+        marginLeft: 2,
+        borderRadius: 2,
+        backgroundColor: token("primary"),
+        animationName: "pulse",
+        animationDuration: 900,
+        animationIterationCount: "infinite",
+      }}
+    />
+  );
+}
+
+/** 用户消息：右对齐的实心气泡。 */
+export function UserBubble(props: { text: string }) {
+  return (
+    <View style={{ alignItems: "flex-end", paddingHorizontal: 16, paddingVertical: 6 }}>
+      <View
+        style={{
+          maxWidth: "86%",
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderRadius: 20,
+          borderCurve: "continuous",
+          backgroundColor: token("primary"),
+        }}
+      >
+        <Text style={{ fontSize: 15, lineHeight: 21, color: token("primary-foreground") }}>
+          {props.text}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+/** 助手消息的头部：头像 + 模型名。 */
+export function AssistantHeader(props: { model: string; streaming?: boolean }) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, height: 26 }}>
+      <View
+        style={{
+          width: 24,
+          height: 24,
+          borderRadius: 7,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: token("muted"),
+          borderWidth: 1,
+          borderColor: token("border"),
+        }}
+      >
+        <Glyph name="brain" size={13} tint={token("primary")} />
+      </View>
+      <Text style={{ flex: 1, fontSize: 13, fontWeight: "600", color: token("muted-foreground") }}>
+        {props.model}
+      </Text>
+      {props.streaming ? <Spinner size={12} tint={token("muted-foreground")} /> : null}
+    </View>
+  );
+}
+
+const stateLabel: Record<string, string> = {
+  running: "运行中",
+  done: "完成",
+  failed: "失败",
+};
+
+/** 工具调用卡：头部是工具名与状态，下面是结果摘要。 */
+export function ToolCard(props: {
+  name: string;
+  state: "running" | "done" | "failed";
+  detail?: string;
+}) {
+  const running = props.state === "running";
+  const failed = props.state === "failed";
+  return (
+    <View
+      style={{
+        borderRadius: 12,
+        borderCurve: "continuous",
+        backgroundColor: token("card"),
+        borderWidth: 1,
+        borderColor: failed ? token("destructive") : token("border"),
+        overflow: "hidden",
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 11 }}>
+        <View
+          style={{
+            width: 30,
+            height: 30,
+            borderRadius: 8,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: token("muted"),
+            borderWidth: 1,
+            borderColor: token("border"),
+          }}
+        >
+          <Glyph
+            name={failed ? "alert" : "terminal"}
+            size={15}
+            tint={failed ? token("destructive") : token("foreground")}
+          />
+        </View>
+        <View style={{ flex: 1, gap: 1 }}>
+          <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
+            {props.name}
+          </Text>
+          <Text style={{ numberOfLines: 1, fontSize: 12, color: token("muted-foreground") }}>
+            {props.detail ?? stateLabel[props.state]}
+          </Text>
+        </View>
+        {running ? (
+          <Spinner size={13} />
+        ) : (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingHorizontal: 9,
+              paddingVertical: 3,
+              borderRadius: 10,
+              backgroundColor: failed ? token("destructive") : token("muted"),
+            }}
+          >
+            <Glyph
+              name={failed ? "alert" : "check"}
+              size={11}
+              tint={failed ? token("primary-foreground") : token("muted-foreground")}
+            />
+            <Text
+              style={{
+                fontSize: 11,
+                fontWeight: "600",
+                color: failed ? token("primary-foreground") : token("muted-foreground"),
+              }}
+            >
+              {stateLabel[props.state]}
+            </Text>
+          </View>
+        )}
+      </View>
+    </View>
+  );
+}
+
+/** 思考块：可折叠，运行中显示计时。 */
+export function ThinkingBlock(props: {
+  text: string;
+  open: boolean;
+  seconds: number | null;
+  onToggle: () => void;
+}) {
+  return (
+    <View style={{ gap: 8 }}>
+      <View
+        onPress={props.onToggle}
+        role="button"
+        accessibilityLabel="思考过程"
+        accessibilityState={{ selected: props.open }}
+        style={{ flexDirection: "row", alignItems: "center", gap: 8, height: 30, alignSelf: "flex-start" }}
+      >
+        {props.seconds === null ? (
+          <Spinner size={13} tint={token("muted-foreground")} />
+        ) : (
+          <Glyph name="brain" size={15} tint={token("muted-foreground")} />
+        )}
+        <Text style={{ fontSize: 13, color: token("muted-foreground") }}>
+          {props.seconds === null ? "思考中…" : `思考了 ${props.seconds} 秒`}
+        </Text>
+        <View
+          style={{
+            transform: props.open ? "rotate(0deg)" : "rotate(-90deg)",
+            transitionProperty: "transform",
+            transitionDuration: 200,
+            transitionTimingFunction: "ease-out",
+          }}
+        >
+          <Glyph name="caret-down" size={13} tint={token("muted-foreground")} />
+        </View>
+      </View>
+      {props.open ? (
+        <View style={{ flexDirection: "row", gap: 10, paddingLeft: 6 }}>
+          <View style={{ width: 2, borderRadius: 1, backgroundColor: token("border") }} />
+          <Text
+            style={{
+              userSelect: "text",
+              flex: 1,
+              fontSize: 13,
+              lineHeight: 19,
+              color: token("muted-foreground"),
+            }}
+          >
+            {props.text}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/** 错误行：说明 + 重试。 */
+export function ErrorRow(props: { message: string; onRetry?: () => void }) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
+        padding: 11,
+        borderRadius: 12,
+        borderCurve: "continuous",
+        backgroundColor: token("muted"),
+        borderWidth: 1,
+        borderColor: token("destructive"),
+      }}
+    >
+      <Glyph name="alert" size={17} tint={token("destructive")} />
+      <Text style={{ flex: 1, fontSize: 13, lineHeight: 18, color: token("foreground") }}>
+        {props.message}
+      </Text>
+      {props.onRetry ? (
+        <View
+          onPress={props.onRetry}
+          role="button"
+          accessibilityLabel="重试"
+          style={{
+            height: 30,
+            paddingHorizontal: 12,
+            borderRadius: 15,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            backgroundColor: token("secondary"),
+          }}
+        >
+          <Glyph name="regenerate" size={12} tint={token("secondary-foreground")} />
+          <Text style={{ fontSize: 12, fontWeight: "600", color: token("secondary-foreground") }}>
+            重试
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/** 空状态里的建议卡。 */
+export function SuggestionCard(props: {
+  glyph: GlyphName;
+  title: string;
+  note: string;
+  onPress: () => void;
+}) {
+  return (
+    <View
+      onPress={props.onPress}
+      role="button"
+      accessibilityLabel={props.title}
+      style={{
+        minHeight: 92,
+        padding: 12,
+        gap: 7,
+        borderRadius: 14,
+        borderCurve: "continuous",
+        backgroundColor: token("card"),
+        borderWidth: 1,
+        borderColor: token("border"),
+      }}
+    >
+      <Glyph name={props.glyph} size={17} tint={token("primary")} />
+      <Text style={{ fontSize: 14, fontWeight: "600", color: token("foreground") }}>
+        {props.title}
+      </Text>
+      <Text style={{ fontSize: 12, lineHeight: 16, color: token("muted-foreground") }}>
+        {props.note}
+      </Text>
+    </View>
+  );
+}

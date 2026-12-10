@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "rpi-bot-native",
+      "version": "0.1.0",
+      "path": "ext/rpi-bot-native",
+      "module": "rpi-bot-native"
+    }
+  ]
+}

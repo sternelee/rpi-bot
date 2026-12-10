@@ -1,0 +1,27 @@
+{
+  "name": "rpi-bot",
+  "id": "com.example.rpibot",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "rpi-bot-native": {
+      "path": "ext/rpi-bot-native"
+    }
+  },
+  "capabilities": {
+    "network": {
+      "hosts": [
+        "api.deepseek.com"
+      ]
+    },
+    "application": true,
+    "openUrl": {
+      "schemes": [
+        "https"
+      ]
+    },
+    "windows": {
+      "max": 1
+    }
+  }
+}

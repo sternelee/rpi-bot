@@ -1,0 +1,233 @@
+//! 从 rpi 的 `AgentEvent` 到 TSX 的增量桥。
+//!
+//! 线程模型：rpi 的 harness 跑在专用 Tokio runtime 上（见 `runtime.rs`），
+//! 它产出的 `AgentEvent` 在这里被转发进一个 `mpsc` channel。TSX 侧通过
+//! `Bridge.next_events()`（`async fn`，nsh 里就是 Promise）拉取。
+//!
+//! 为什么不直接推：nsh 的 `Callback` 内部是 `Rc<dyn CallbackHandle>`，不是
+//! `Send`；`host_post` 走 `act()`，只能在引擎线程调用。两者都不能跨线程用。
+//!
+//! 为什么这里不再做时间窗口聚合：`rpi-ai` 内部已按 64 字节 / 40ms 聚合
+//! （`providers/mod.rs` 的 `DELTA_FLUSH_BYTES` / `DELTA_FLUSH_INTERVAL`），
+//! 应用层重复聚合只会增加延迟。
+
+use nsh_core::prelude::*;
+use rpi_agent::AgentEvent;
+use rpi_ai::types::AssistantMessageEvent;
+use std::sync::OnceLock;
+use tokio::sync::mpsc;
+
+/// 推给 UI 的一条增量。
+///
+/// 必须是 `#[derive(JsObject)]` 的具名 struct：nsh 的跨语言边界要求类型实现
+/// `JsValue`，而 `JsObject` 派生只支持具名 struct，`PropEnum` 只支持 unit
+/// 变体 enum。带字段的 enum 会报 `` `UiDelta` cannot cross to JS ``。
+#[derive(Debug, Clone, JsObject)]
+pub struct UiDelta {
+    /// `text` | `thinking` | `toolStart` | `toolEnd` | `turnDone` | `error` | `lagged`
+    pub kind: String,
+    /// 产生这条增量的会话。
+    pub session_id: String,
+    /// 文本/思考增量；工具事件里是工具名；`error` 里是错误消息。
+    pub text: String,
+    /// 工具调用的 id（仅工具事件）。
+    pub call_id: String,
+    /// 工具是否失败（仅 `toolEnd`）。
+    pub is_error: bool,
+}
+
+impl UiDelta {
+    fn text(session_id: &str, chunk: impl Into<String>) -> Self {
+        Self {
+            kind: "text".into(),
+            session_id: session_id.into(),
+            text: chunk.into(),
+            call_id: String::new(),
+            is_error: false,
+        }
+    }
+
+    fn thinking(session_id: &str, chunk: impl Into<String>) -> Self {
+        Self {
+            kind: "thinking".into(),
+            session_id: session_id.into(),
+            text: chunk.into(),
+            call_id: String::new(),
+            is_error: false,
+        }
+    }
+
+    fn tool_start(session_id: &str, tool: impl Into<String>, call_id: impl Into<String>) -> Self {
+        Self {
+            kind: "toolStart".into(),
+            session_id: session_id.into(),
+            text: tool.into(),
+            call_id: call_id.into(),
+            is_error: false,
+        }
+    }
+
+    fn tool_end(
+        session_id: &str,
+        tool: impl Into<String>,
+        call_id: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self {
+            kind: "toolEnd".into(),
+            session_id: session_id.into(),
+            text: tool.into(),
+            call_id: call_id.into(),
+            is_error,
+        }
+    }
+
+    fn turn_done(session_id: &str) -> Self {
+        Self {
+            kind: "turnDone".into(),
+            session_id: session_id.into(),
+            text: String::new(),
+            call_id: String::new(),
+            is_error: false,
+        }
+    }
+
+    fn error(session_id: &str, message: impl Into<String>) -> Self {
+        Self {
+            kind: "error".into(),
+            session_id: session_id.into(),
+            text: message.into(),
+            call_id: String::new(),
+            is_error: true,
+        }
+    }
+
+    fn lagged(session_id: &str, dropped: u64) -> Self {
+        Self {
+            kind: "lagged".into(),
+            session_id: session_id.into(),
+            text: dropped.to_string(),
+            call_id: String::new(),
+            is_error: false,
+        }
+    }
+}
+
+static TX: OnceLock<mpsc::UnboundedSender<UiDelta>> = OnceLock::new();
+static RX: OnceLock<tokio::sync::Mutex<mpsc::UnboundedReceiver<UiDelta>>> = OnceLock::new();
+
+/// 全局 channel。必须在任何发送/接收之前调用一次。
+pub(crate) fn channel() -> &'static mpsc::UnboundedSender<UiDelta> {
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = RX.set(tokio::sync::Mutex::new(rx));
+        tx
+    })
+}
+
+fn delta_text(ev: &AssistantMessageEvent) -> Option<&str> {
+    match ev {
+        AssistantMessageEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+        _ => None,
+    }
+}
+
+fn delta_thinking(ev: &AssistantMessageEvent) -> Option<&str> {
+    match ev {
+        AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(delta.as_str()),
+        _ => None,
+    }
+}
+
+/// 订阅一轮 run 的 `AgentEvent`，转发进 channel。
+///
+/// 在 `AgentEnd` 时发一条 `turnDone` 并结束。`Lagged` 说明 UI 消费太慢、
+/// broadcast 缓冲溢出，丢掉的事件数报给 UI，不静默。
+pub(crate) fn spawn_pump(
+    mut rx: tokio::sync::broadcast::Receiver<AgentEvent>,
+    session_id: String,
+) {
+    let tx = channel().clone();
+    tokio::spawn(async move {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    let _ = tx.send(UiDelta::lagged(&session_id, n));
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+
+            match ev {
+                AgentEvent::MessageUpdate {
+                    assistant_message_event,
+                    ..
+                } => {
+                    if let Some(t) = delta_text(&assistant_message_event) {
+                        let _ = tx.send(UiDelta::text(&session_id, t));
+                    }
+                    if let Some(t) = delta_thinking(&assistant_message_event) {
+                        let _ = tx.send(UiDelta::thinking(&session_id, t));
+                    }
+                }
+                AgentEvent::ToolExecutionStart {
+                    tool_name,
+                    tool_call_id,
+                    ..
+                } => {
+                    let _ = tx.send(UiDelta::tool_start(&session_id, tool_name, tool_call_id));
+                }
+                AgentEvent::ToolExecutionEnd {
+                    tool_name,
+                    tool_call_id,
+                    is_error,
+                    ..
+                } => {
+                    let _ = tx.send(UiDelta::tool_end(
+                        &session_id,
+                        tool_name,
+                        tool_call_id,
+                        is_error,
+                    ));
+                }
+                AgentEvent::RetryScheduled { error, attempt, .. } => {
+                    let _ = tx.send(UiDelta::error(
+                        &session_id,
+                        format!("重试 #{attempt}：{error}"),
+                    ));
+                }
+                AgentEvent::AgentEnd { .. } => {
+                    let _ = tx.send(UiDelta::turn_done(&session_id));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// 拉一批增量给 UI。
+///
+/// 先非阻塞地尽量多取（上限 `max`），取空了就 `await` 一条。这样 TSX 侧的
+/// `while` 循环天然被挂起，不会空转，也不需要每帧一次跨语言调用。
+///
+/// 注意用 `tokio::sync::Mutex`：`std::sync::Mutex` 的 guard 不能跨 `await`。
+pub async fn next_batch(max: usize) -> Vec<UiDelta> {
+    channel();
+    let rx = RX.get().expect("bridge channel not initialized");
+    let mut guard = rx.lock().await;
+
+    let mut out = Vec::new();
+    while let Ok(delta) = guard.try_recv() {
+        out.push(delta);
+        if out.len() >= max {
+            return out;
+        }
+    }
+
+    if let Some(delta) = guard.recv().await {
+        out.push(delta);
+    }
+    out
+}

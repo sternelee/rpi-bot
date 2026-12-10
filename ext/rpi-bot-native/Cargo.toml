@@ -1,0 +1,24 @@
+[package]
+name = "rpi-bot-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+nsh-core = "0.9.0"
+nsh-base = { version = "0.9.0", default-features = false }
+
+# rpi agent runtime
+rpi-ai = { version = "1.0.1", features = ["providers"] }
+rpi-agent = "1.0.1"
+rpi-harness = { version = "1.0.1", features = ["durable-sqlite"] }
+rpi-tools = "1.0.1"
+
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+async-trait = "0.1"
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
