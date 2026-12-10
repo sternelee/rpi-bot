@@ -223,6 +223,13 @@ export function SettingsScreen(props: { onClose: () => void }) {
           </View>
         </Group>
 
+        {/* 工具 */}
+        <Group title="工具">
+          <Row title="工作目录" note="Bot 只能在这里读写文件和跑命令" value={Bridge.workspace()} />
+          <Divider />
+          <Row title="可用工具" value="read · write · edit · bash" />
+        </Group>
+
         {/* 关于 */}
         <Group title="关于">
           <Row title="rpi-bot" note="本地运行的 Agent，基于 rpi + nsh" value="1.0.0" />

@@ -1,33 +1,76 @@
-// Agent chat 的端到端验证：真实调 DeepSeek，确认流式渲染。
+// Agent chat 的端到端验证：真实调 DeepSeek + 真实工具执行。
 import { expect, open, test } from "nsh/test";
 
 test("空状态：Bot 名 + 建议卡", async () => {
   const app = await open("./App.tsx");
   const texts = app.texts();
-  // 默认 Bot 是「研究员」，副标题与建议卡都应渲染
   expect(texts).toContain("研究员");
   expect(texts).toContain("把好奇变成答案");
   expect(texts).toContain("查一下最新资料");
   expect(texts).toContain("Deepseek Flash");
 });
 
-test("真实对话：DeepSeek 流式回复", async () => {
-  const app = await open("./App.tsx");
-  await app.type("给 研究员 发消息", "只回复两个字：你好");
+/**
+ * 发一条消息，等助手回复。
+ *
+ * 注意：`app.texts()` 里既有用户消息也有助手消息，所以判断「助手说了什么」
+ * 不能只看整个屏幕 —— 那样会匹配到我们自己写的 prompt，造成假通过。
+ * 这里用「发送后新增的文本」作为助手输出。
+ */
+async function ask(app: any, prompt: string, ms = 120000) {
+  await app.type("给 研究员 发消息", prompt);
   await app.press("发送");
 
-  const deadline = Date.now() + 60000;
-  let rendered = "";
+  // 「插话」按钮只在运行中出现；它消失 = 这一轮结束。
+  // 不能用「生成中」判断，顶栏徽章在运行中也显示「生成中」。
+  const deadline = Date.now() + ms;
+  let sawRunning = false;
   while (Date.now() < deadline) {
-    const all = app.texts().join("\n");
-    // 用户消息 + 助手回复：屏幕上应出现两次「你好」
-    if (all.split("你好").length > 2) {
-      rendered = all;
+    const texts = app.texts();
+    if (texts.includes("插话")) sawRunning = true;
+    if (sawRunning && !texts.includes("插话")) {
+      await new Promise((r) => setTimeout(r, 800));
       break;
     }
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 250));
   }
-  if (!rendered) rendered = app.texts().join("\n");
-  console.log("SCREEN:", rendered);
-  expect(rendered.split("你好").length).toBeGreaterThan(2);
-});
+
+  // 助手输出 = 屏幕上除了固定 chrome（Bot 名/副标题/模型名/按钮）和
+  // 我们自己发的 prompt 之外的所有文本。这样不会把 prompt 当成回复。
+  const chrome = new Set([
+    "研究员", "把好奇变成答案", "Deepseek Flash",
+    "发送", "插话", "停止", "生成中", "生成中 · 可插话或停止",
+  ]);
+  const texts = app.texts();
+  const fresh = texts.filter((t) => !chrome.has(t) && t !== prompt).join("\n");
+  return { fresh, all: texts.join("\n") };
+}
+
+test("工具：bash 真的执行", async () => {
+  const app = await open("./App.tsx");
+  const { fresh, all } = await ask(
+    app,
+    "用 bash 工具运行 `echo rpibot-tool-ok`，然后只告诉我输出是什么。",
+  );
+  console.log("=== BASH fresh ===", fresh);
+  console.log("=== BASH all ===", all);
+  // 助手侧应出现工具卡（bash）与命令输出
+  // 工具卡：名字 + 命令参数 + 完成态
+  expect(fresh).toContain("bash");
+  expect(fresh).toContain("rpibot-tool-ok");
+  expect(fresh).toContain("完成");
+}, 120000);
+
+test("工具：写文件 + 读回来", async () => {
+  const app = await open("./App.tsx");
+  const { fresh, all } = await ask(
+    app,
+    "用 write 工具在工作目录写一个 hello.txt，内容是 rpibot-file-ok。然后用 read 读回来确认。",
+  );
+  console.log("=== FILE fresh ===", fresh);
+  console.log("=== FILE all ===", all);
+  // write 卡带路径，read 卡带内容，两张都完成
+  expect(fresh).toContain("write");
+  expect(fresh).toContain("hello.txt");
+  expect(fresh).toContain("rpibot-file-ok");
+}, 120000);

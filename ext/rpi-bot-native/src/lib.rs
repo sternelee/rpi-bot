@@ -77,6 +77,11 @@ impl Bridge {
     pub fn current_bot() -> String {
         runtime::current_bot()
     }
+
+    /// Bot 的工作目录：读写文件和跑命令都限制在这里。
+    pub fn workspace() -> String {
+        runtime::workspace_root().to_string_lossy().into_owned()
+    }
 }
 
 /// Bot 档案管理：列表、新建、修改、删除。

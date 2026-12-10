@@ -34,6 +34,8 @@ pub struct UiDelta {
     pub call_id: String,
     /// 工具是否失败（仅 `toolEnd`）。
     pub is_error: bool,
+    /// 工具参数或结果的摘要，给 UI 显示。
+    pub detail: String,
 }
 
 impl UiDelta {
@@ -44,6 +46,7 @@ impl UiDelta {
             text: chunk.into(),
             call_id: String::new(),
             is_error: false,
+            detail: String::new(),
         }
     }
 
@@ -54,16 +57,23 @@ impl UiDelta {
             text: chunk.into(),
             call_id: String::new(),
             is_error: false,
+            detail: String::new(),
         }
     }
 
-    fn tool_start(session_id: &str, tool: impl Into<String>, call_id: impl Into<String>) -> Self {
+    fn tool_start(
+        session_id: &str,
+        tool: impl Into<String>,
+        call_id: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
         Self {
             kind: "toolStart".into(),
             session_id: session_id.into(),
             text: tool.into(),
             call_id: call_id.into(),
             is_error: false,
+            detail: detail.into(),
         }
     }
 
@@ -72,6 +82,7 @@ impl UiDelta {
         tool: impl Into<String>,
         call_id: impl Into<String>,
         is_error: bool,
+        detail: impl Into<String>,
     ) -> Self {
         Self {
             kind: "toolEnd".into(),
@@ -79,6 +90,7 @@ impl UiDelta {
             text: tool.into(),
             call_id: call_id.into(),
             is_error,
+            detail: detail.into(),
         }
     }
 
@@ -89,6 +101,7 @@ impl UiDelta {
             text: String::new(),
             call_id: String::new(),
             is_error: false,
+            detail: String::new(),
         }
     }
 
@@ -99,6 +112,7 @@ impl UiDelta {
             text: message.into(),
             call_id: String::new(),
             is_error: true,
+            detail: String::new(),
         }
     }
 
@@ -109,6 +123,7 @@ impl UiDelta {
             text: dropped.to_string(),
             call_id: String::new(),
             is_error: false,
+            detail: String::new(),
         }
     }
 }
@@ -174,21 +189,30 @@ pub(crate) fn spawn_pump(
                 AgentEvent::ToolExecutionStart {
                     tool_name,
                     tool_call_id,
-                    ..
+                    args,
                 } => {
-                    let _ = tx.send(UiDelta::tool_start(&session_id, tool_name, tool_call_id));
+                    // 带上参数摘要，UI 才能显示「读哪个文件」「跑什么命令」。
+                    let detail = summarize_args(&tool_name, &args);
+                    let _ = tx.send(UiDelta::tool_start(
+                        &session_id,
+                        tool_name,
+                        tool_call_id,
+                        detail,
+                    ));
                 }
                 AgentEvent::ToolExecutionEnd {
                     tool_name,
                     tool_call_id,
+                    result,
                     is_error,
-                    ..
                 } => {
+                    let detail = summarize_result(&result);
                     let _ = tx.send(UiDelta::tool_end(
                         &session_id,
                         tool_name,
                         tool_call_id,
                         is_error,
+                        detail,
                     ));
                 }
                 AgentEvent::RetryScheduled { error, attempt, .. } => {
@@ -205,6 +229,42 @@ pub(crate) fn spawn_pump(
             }
         }
     });
+}
+
+/// 工具参数的摘要：读/写哪个文件、跑什么命令。
+fn summarize_args(tool: &str, args: &serde_json::Value) -> String {
+    let pick = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    match tool {
+        "bash" => {
+            let cmd = pick("command");
+            truncate(cmd, 80)
+        }
+        "read" | "write" | "edit" => truncate(pick("path"), 80),
+        _ => {
+            let s = args.to_string();
+            truncate(&s, 80)
+        }
+    }
+}
+
+/// 工具结果的摘要：取第一行文本，太长就截断。
+fn summarize_result(result: &rpi_agent::AgentToolResult) -> String {
+    for c in &result.content {
+        if let rpi_agent::TextContentOrImage::Text(t) = c {
+            let first = t.text.lines().next().unwrap_or("");
+            return truncate(first, 100);
+        }
+    }
+    String::new()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    format!("{head}…")
 }
 
 /// 拉一批增量给 UI。

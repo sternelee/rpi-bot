@@ -83,10 +83,11 @@ const stateLabel: Record<string, string> = {
   failed: "失败",
 };
 
-/** 工具调用卡：头部是工具名与状态，下面是结果摘要。 */
+/** 工具调用卡：头部是工具名与状态，下面是参数/结果摘要。 */
 export function ToolCard(props: {
   name: string;
   state: "running" | "done" | "failed";
+  /** 参数摘要（运行中）或结果摘要（完成后）。 */
   detail?: string;
 }) {
   const running = props.state === "running";
@@ -126,7 +127,7 @@ export function ToolCard(props: {
             {props.name}
           </Text>
           <Text style={{ numberOfLines: 1, fontSize: 12, color: token("muted-foreground") }}>
-            {props.detail ?? stateLabel[props.state]}
+            {props.detail && props.detail.length > 0 ? props.detail : stateLabel[props.state]}
           </Text>
         </View>
         {running ? (

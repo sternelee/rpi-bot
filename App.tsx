@@ -40,6 +40,8 @@ interface ToolItem {
   id: string;
   name: string;
   state: ToolState;
+  /** 参数摘要（运行中）或结果摘要（完成后）。 */
+  detail: string;
 }
 
 interface Message {
@@ -170,12 +172,19 @@ function App() {
       } else if (d.kind === "toolStart") {
         liveTools.set([
           ...liveTools(),
-          { id: d.callId || `t${seq++}`, name: d.text, state: "running" },
+          { id: d.callId || `t${seq++}`, name: d.text, state: "running", detail: d.detail },
         ]);
       } else if (d.kind === "toolEnd") {
         liveTools.set(
           liveTools().map((t) =>
-            t.id === d.callId ? { ...t, state: d.isError ? "failed" : "done" } : t,
+            t.id === d.callId
+              ? {
+                  ...t,
+                  state: d.isError ? "failed" : "done",
+                  // 完成后显示结果摘要，没有就保留参数摘要。
+                  detail: d.detail && d.detail.length > 0 ? d.detail : t.detail,
+                }
+              : t,
           ),
         );
       } else if (d.kind === "error") {
@@ -335,7 +344,7 @@ function App() {
         {m().tools.length > 0 ? (
           <View style={{ gap: 8 }}>
             <Each of={m().tools} key={(t) => t.id}>
-              {(t) => <ToolCard name={t().name} state={t().state} />}
+              {(t) => <ToolCard name={t().name} state={t().state} detail={t().detail} />}
             </Each>
           </View>
         ) : null}

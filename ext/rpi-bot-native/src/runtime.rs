@@ -24,8 +24,11 @@ use rpi_harness::session::jsonl::{
     JsonlSessionCreateOptions, JsonlSessionRepo, JsonlSessionRepoOptions,
 };
 use rpi_harness::session::{DefaultIdGenerator, Session, SystemClock};
-use rpi_harness::types::AgentHarnessOptions;
-use rpi_tools::{FileSystem, OsExecutionEnv};
+use rpi_harness::types::{AgentHarnessOptions, HarnessTool};
+use rpi_tools::{
+    create_bash_tool, create_edit_tool, create_read_tool, create_write_tool, ExecutionEnv,
+    ExecutionToolContext, FileSystem, MutatingEnv, OsExecutionEnv,
+};
 use tokio::runtime::Runtime;
 
 use crate::bots;
@@ -70,6 +73,57 @@ fn inner() -> &'static Inner {
 /// 会话落盘目录。移动端会换成 App Sandbox 路径。
 fn sessions_root() -> PathBuf {
     std::env::temp_dir().join("rpi-bot-sessions")
+}
+
+/// Bot 读写文件、跑命令的工作目录。
+///
+/// 默认是 `~/rpi-bot-workspace`，可用环境变量 `RPI_BOT_WORKSPACE` 覆盖。
+/// 工具只能在这个目录里操作，避免模型碰到用户的其他文件。
+pub fn workspace_root() -> PathBuf {
+    if let Ok(p) = std::env::var("RPI_BOT_WORKSPACE") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("rpi-bot-workspace")
+}
+
+/// 把 Bot 自己的角色设定和工具说明拼成完整系统提示词。
+fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
+    let mut out = String::new();
+    if !role.trim().is_empty() {
+        out.push_str(role.trim());
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!(
+        "## 你的工作目录\n\
+         你可以读写文件的目录是 `{}`。所有路径都相对于它，不要访问这个目录之外的地方。\n\n\
+         ## 你可以用的工具\n\
+         - `read`：读一个文件。\n\
+         - `write`：写一个新文件（会覆盖同名文件）。\n\
+         - `edit`：改已有文件里的某一段。\n\
+         - `bash`：在这个目录里跑一条 shell 命令。\n\n\
+         需要看文件、改文件、跑命令时直接用工具，不要凭空猜内容。\
+         工具返回的结果就是事实，按它回答。",
+        workspace.display()
+    ));
+    out
+}
+
+/// 装配内置工具：read / write / edit / bash，全部限制在 `workspace` 里。
+fn build_tools(workspace: &PathBuf) -> Vec<HarnessTool> {
+    let env = Arc::new(OsExecutionEnv::with_cwd(workspace.clone()));
+    let as_exec: Arc<dyn ExecutionEnv> = env.clone();
+    let as_mut: Arc<dyn MutatingEnv> = env;
+    let ctx = ExecutionToolContext::new(as_exec, Some(as_mut));
+
+    vec![
+        HarnessTool::new(create_read_tool(&ctx, None)),
+        HarnessTool::new(create_write_tool(&ctx)),
+        HarnessTool::new(create_edit_tool(&ctx)),
+        HarnessTool::new(create_bash_tool(&ctx, None)),
+    ]
 }
 
 /// `rpi` CLI 的 provider 配置，与 `rpi` 共用。
@@ -197,15 +251,22 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
             vec![model.clone()],
         );
 
+        // 工具的工作目录：Bot 只能在这里读写和跑命令。
+        let workspace = workspace_root();
+        std::fs::create_dir_all(&workspace)
+            .map_err(|e| format!("创建 workspace 失败 {}：{e}", workspace.display()))?;
+        let tools = build_tools(&workspace);
+        let tool_names: Vec<String> = tools
+            .iter()
+            .map(|t| t.tool.schema().name.clone())
+            .collect();
+
         let harness = AgentHarness::create(AgentHarnessOptions {
             model,
             models: vec![Arc::new(provider) as Arc<dyn Provider>],
-            tools: Vec::new(),
-            system_prompt: if system_prompt.trim().is_empty() {
-                None
-            } else {
-                Some(system_prompt)
-            },
+            tools,
+            active_tool_names: tool_names,
+            system_prompt: Some(compose_system_prompt(&system_prompt, &workspace)),
             session,
             agent_emitter: Some(emitter),
             ..Default::default()
