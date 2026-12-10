@@ -19,7 +19,7 @@ import {
 } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Approvals, Bots, Bridge, Groups, type BotProfile, type Group, type UiDelta } from "rpi-bot-native";
+import { Approvals, Bots, Bridge, Groups, Tasks, type BotProfile, type Group, type TaskItem, type UiDelta } from "rpi-bot-native";
 import { BotAvatar, BotRow } from "./src/chat/avatar";
 import { Glyph } from "./src/chat/glyphs";
 import {
@@ -37,6 +37,7 @@ import {
   UserBubble,
 } from "./src/chat/parts";
 import { GroupEditor } from "./src/chat/group-editor";
+import { TaskPanel } from "./src/chat/task-panel";
 import { SettingsScreen } from "./src/chat/settings";
 
 type ToolState = "running" | "done" | "failed";
@@ -115,6 +116,10 @@ function App() {
   const currentGroup = signal(Bridge.currentGroup());
   /** 群编辑器：`undefined` 关闭，`null` 新建，Group 编辑。 */
   const groupEditor = signal<Group | null | undefined>(undefined);
+  /** 任务面板：当前会话的任务列表。 */
+  const tasks = signal<TaskItem[]>([]);
+  /** 面板是否收起（宽屏时用户手动关掉）。 */
+  const tasksHidden = signal(false);
   const histories = signal<Histories>({});
   const draft = signal("");
   const modelName = signal(Bridge.modelLabel());
@@ -276,6 +281,12 @@ function App() {
       } else if (d.kind === "speaker") {
         // 群聊里轮到某个 Bot 发言：把当前 live 消息的说话人切过去。
         liveSpeaker.set(d.text);
+      } else if (d.kind === "tasks") {
+        try {
+          tasks.set(JSON.parse(d.detail) as TaskItem[]);
+        } catch {
+          // 解析失败就忽略，不影响对话。
+        }
       } else if (d.kind === "approval") {
         // detail 是「原因｜命令｜bot_id｜bot_name」。
         const parts = d.detail.split("｜");
@@ -402,6 +413,8 @@ function App() {
     currentBot.set(id);
     drawer.set(false);
     following.set(true);
+    tasks.set(Tasks.list(id));
+    tasksHidden.set(false);
   };
 
   const switchGroup = (id: string) => {
@@ -410,11 +423,16 @@ function App() {
     currentGroup.set(id);
     drawer.set(false);
     following.set(true);
+    tasks.set(Tasks.list(id));
+    tasksHidden.set(false);
   };
 
   const newChat = () => {
     if (running()) return;
     setMessages([]);
+    Tasks.clear(sessionKey());
+    tasks.set([]);
+    tasksHidden.set(false);
     drawer.set(false);
   };
 
@@ -874,6 +892,11 @@ function App() {
         </View>
       </View>
 
+      {/* 窄屏任务进度 */}
+      <If when={!wide() && tasks().length > 0}>
+        <TaskPanel tasks={tasks()} compact />
+      </If>
+
       {/* 消息区 */}
       <View style={{ flex: 1, paddingBottom: "env(keyboard-inset-height)" }}>
         <If when={rows().length > 0} else={emptyState()}>
@@ -1049,6 +1072,9 @@ function App() {
           <>
             <If when={wide()}>{sidebar()}</If>
             {chat()}
+            <If when={wide() && !tasksHidden() && tasks().length > 0}>
+              <TaskPanel tasks={tasks()} onClose={() => tasksHidden.set(true)} />
+            </If>
             <If when={!wide() && drawer()}>
               <View
                 style={{

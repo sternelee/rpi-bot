@@ -242,3 +242,38 @@ test("批准后自动重试：命令真的执行", async () => {
   // 把 marker 打到日志里，外层 bash 用它检查文件
   console.log("=== RETRY MARKER ===", marker);
 }, 180000);
+
+test("任务面板：模型登记任务并更新状态", async () => {
+  const { Bridge, Tasks } = await import("rpi-bot-native");
+
+  Bridge.selectGroup("");
+  Bridge.selectBot("coder");
+  Tasks.clear("coder");
+
+  // 让它做一件明确的多步事，应该会用 task 工具
+  await Bridge.send(
+    "用 task 工具登记三个任务：step-1 叫「读文件」，step-2 叫「改文件」，step-3 叫「跑测试」。" +
+      "先把三个都设成 pending，然后把 step-1 改成 done。不要做别的。",
+  );
+
+  const list = Tasks.list("coder");
+  console.log("=== TASKS ===", JSON.stringify(list));
+
+  expect(list.length).toBeGreaterThanOrEqual(3);
+
+  const step1 = list.find((t) => t.id === "step-1");
+  expect(step1).toBeTruthy();
+  expect(step1!.title).toContain("读文件");
+  expect(step1!.status).toBe("done");
+
+  const step2 = list.find((t) => t.id === "step-2");
+  expect(step2).toBeTruthy();
+  expect(step2!.status).toBe("pending");
+
+  // 都归属到 coder
+  expect(list.every((t) => t.botId === "coder")).toBe(true);
+
+  // 清空
+  Tasks.clear("coder");
+  expect(Tasks.list("coder").length).toBe(0);
+}, 180000);

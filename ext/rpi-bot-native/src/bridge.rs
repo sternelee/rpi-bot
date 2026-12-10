@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 #[derive(Debug, Clone, JsObject)]
 pub struct UiDelta {
     /// `text` | `thinking` | `toolStart` | `toolEnd` | `turnDone` | `error`
-    /// | `lagged` | `approval` | `usage`
+    /// | `lagged` | `approval` | `usage` | `speaker` | `tasks`
     pub kind: String,
     /// 产生这条增量的会话。
     pub session_id: String,
@@ -349,6 +349,20 @@ fn truncate(s: &str, max: usize) -> String {
     }
     let head: String = s.chars().take(max).collect();
     format!("{head}…")
+}
+
+/// 把整张任务列表推给 UI。`detail` 是 JSON 数组，UI 直接替换。
+pub(crate) fn push_tasks(session_id: &str, list: &[crate::tasks::TaskItem]) {
+    let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
+    let _ = channel().send(UiDelta {
+        kind: "tasks".into(),
+        session_id: session_id.into(),
+        text: String::new(),
+        call_id: String::new(),
+        is_error: false,
+        detail: json,
+        speaker: String::new(),
+    });
 }
 
 /// 从别处（审批拦截器）往 channel 里塞一条增量。

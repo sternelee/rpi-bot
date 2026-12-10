@@ -18,10 +18,12 @@ pub mod bridge;
 pub mod groups;
 pub mod mcp;
 pub mod runtime;
+pub mod tasks;
 
 use approval::PendingApproval;
 use groups::Group;
 use mcp::McpServerInfo;
+use tasks::TaskItem;
 use bots::BotProfile;
 use bridge::UiDelta;
 
@@ -36,7 +38,8 @@ fn native(registry: &mut Registry) {
         .module::<Bots>()
         .module::<Approvals>()
         .module::<Mcp>()
-        .module::<Groups>();
+        .module::<Groups>()
+        .module::<Tasks>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -206,6 +209,23 @@ impl Groups {
     /// 删一个群。
     pub fn remove(id: String) -> Result<(), String> {
         groups::delete(&id)
+    }
+}
+
+/// 任务面板：Bot 登记的工作项。
+#[module]
+pub struct Tasks;
+
+#[module]
+impl Tasks {
+    /// 某个会话的全部任务。
+    pub fn list(session_id: String) -> Vec<TaskItem> {
+        tasks::list(&session_id)
+    }
+
+    /// 清空某个会话的任务。
+    pub fn clear(session_id: String) {
+        tasks::clear(&session_id);
     }
 }
 

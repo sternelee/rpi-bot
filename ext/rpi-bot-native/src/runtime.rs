@@ -211,7 +211,7 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
 }
 
 /// 装配工具：内置 read/write/edit/bash（限制在 `workspace`）+ 全部 MCP 工具。
-async fn build_tools(workspace: &PathBuf) -> Vec<HarnessTool> {
+async fn build_tools(workspace: &PathBuf, session_id: &str, bot_id: &str) -> Vec<HarnessTool> {
     let env = Arc::new(OsExecutionEnv::with_cwd(workspace.clone()));
     let as_exec: Arc<dyn ExecutionEnv> = env.clone();
     let as_mut: Arc<dyn MutatingEnv> = env;
@@ -222,6 +222,11 @@ async fn build_tools(workspace: &PathBuf) -> Vec<HarnessTool> {
         HarnessTool::new(create_write_tool(&ctx)),
         HarnessTool::new(create_edit_tool(&ctx)),
         HarnessTool::new(create_bash_tool(&ctx, None)),
+        // 任务面板：模型用它登记多步工作，用户能在侧栏看到进度。
+        HarnessTool::new(Arc::new(crate::tasks::TaskTool::new(
+            session_id.to_string(),
+            bot_id.to_string(),
+        ))),
     ];
 
     // MCP 工具：连不上就跳过，不影响内置工具。
@@ -360,7 +365,7 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
         let workspace = workspace_root();
         std::fs::create_dir_all(&workspace)
             .map_err(|e| format!("创建 workspace 失败 {}：{e}", workspace.display()))?;
-        let tools = build_tools(&workspace).await;
+        let tools = build_tools(&workspace, &bot_id, &bot_id).await;
         let tool_names: Vec<String> = tools
             .iter()
             .map(|t| t.tool.schema().name.clone())
