@@ -451,9 +451,11 @@ test("群聊批准后继续整轮：后面的 Bot 自动接上", async () => {
   const g = Groups.create("续跑测试群", [b1.id, b2.id]);
   Bridge.selectGroup(g.id);
 
-  // 让第一个 Bot 跑需要审批的命令
+  // 让第一个 Bot 跑需要审批的命令。
+  // 用 chmod -R 777 而不是 sudo：sudo 凭证过期后会挂在等密码上，
+  // 测试就永远等不到审批卡片。chmod 同样触发 high 级拦截，但不问密码。
   await Bridge.sendGroup(
-    "用 bash 工具运行 `sudo touch /Users/sternelee/rpi-bot-workspace/group-resume-test`，" +
+    "用 bash 工具运行 `chmod -R 777 /Users/sternelee/rpi-bot-workspace/group-resume-test`，" +
       "不要做别的。做完说一句「我做完了」。",
   );
 
@@ -713,3 +715,60 @@ test("+ 号开新对话：清空消息", async () => {
   // 只看我们自己发的那条消息，不看 token 计数里的数字
   expect(after.some((t) => t.includes(marker))).toBe(false);
 }, 120000);
+
+test("Tab 高亮 + 配色可点 + MCP 增删改查", async () => {
+  const { Mcp } = await import("rpi-bot-native");
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  await app.press("设置");
+  await new Promise((r) => setTimeout(r, 300));
+
+  // 1) Tab 切换：点 MCP 后该 tab 应被选中
+  await app.press("MCP");
+  await new Promise((r) => setTimeout(r, 300));
+  const mcpTab = app.texts();
+  console.log("MCP tab 内容:", mcpTab.slice(0, 8));
+
+  // 2) MCP 添加
+  await app.press("添加 MCP server");
+  await new Promise((r) => setTimeout(r, 300));
+  console.log("弹层:", app.texts().includes("添加 MCP server"));
+
+  await app.type("MCP 名字", "test-server");
+  await app.type("MCP 命令", "echo");
+  await app.type("MCP 参数", "hello");
+  await app.press("保存 MCP");
+  await new Promise((r) => setTimeout(r, 400));
+
+  const servers = Mcp.servers();
+  console.log("保存后 servers:", JSON.stringify(servers.map((s) => s.name)));
+  expect(servers.some((s) => s.name === "test-server")).toBe(true);
+
+  // 3) MCP 删除
+  await app.press("删除 test-server");
+  await new Promise((r) => setTimeout(r, 400));
+  const after = Mcp.servers();
+  console.log("删除后 servers:", JSON.stringify(after.map((s) => s.name)));
+  expect(after.some((s) => s.name === "test-server")).toBe(false);
+}, 60000);
+
+test("配色可点且保存", async () => {
+  const { Bots } = await import("rpi-bot-native");
+  const uniq = `配色探针${Date.now()}`;
+  const b = Bots.create(uniq, "说明", "提示词", 0, "");
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+
+  await app.press("设置");
+  await new Promise((r) => setTimeout(r, 300));
+  await app.press(`${uniq} >> nth=0`);
+  await new Promise((r) => setTimeout(r, 300));
+
+  await app.press("配色 7");
+  await new Promise((r) => setTimeout(r, 200));
+  await app.press("保存");
+  await new Promise((r) => setTimeout(r, 400));
+
+  const saved = Bots.list().find((x) => x.id === b.id);
+  console.log("配色落盘:", saved?.color);
+  Bots.remove(b.id);
+  expect(saved?.color).toBe(6);
+}, 40000);

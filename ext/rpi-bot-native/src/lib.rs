@@ -351,6 +351,21 @@ impl Mcp {
             .map(|p| p.to_string_lossy().into_owned())
             .collect()
     }
+
+    /// 加或改一个 server。`args` / `env` 是每行一个。
+    pub fn upsert(name: String, command: String, args: Vec<String>, env: Vec<String>) -> Result<(), String> {
+        mcp::upsert_server(&name, &command, args, env)
+    }
+
+    /// 删一个 server。
+    pub fn remove(name: String) -> Result<(), String> {
+        mcp::remove_server(&name)
+    }
+
+    /// 某个 server 的工具名列表（已连接时才有）。
+    pub fn tools(name: String) -> Vec<String> {
+        mcp::tools_of(&name)
+    }
 }
 
 // ---------------------------------------------------------------------------

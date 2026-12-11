@@ -89,6 +89,97 @@ pub fn load_config() -> HashMap<String, ServerConfig> {
     out
 }
 
+/// 本 app 自己的配置文件：增删改都写它（优先级最高）。
+fn own_config_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".rpi-bot").join("mcp.json")
+}
+
+fn save_own(cfg: &HashMap<String, ServerConfig>) -> Result<(), String> {
+    let path = own_config_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    let file = ConfigFile { servers: cfg.clone() };
+    let raw = serde_json::to_string_pretty(&file).map_err(|e| format!("序列化失败：{e}"))?;
+    std::fs::write(&path, raw).map_err(|e| format!("写入失败：{e}"))
+}
+
+/// 只读本 app 自己的配置（增删改的对象）。
+fn load_own() -> HashMap<String, ServerConfig> {
+    let Ok(raw) = std::fs::read_to_string(own_config_path()) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<ConfigFile>(&raw)
+        .map(|c| c.servers)
+        .unwrap_or_default()
+}
+
+/// 加或改一个 server。`args` 是命令行参数，`env` 是环境变量（`KEY=VALUE` 形式）。
+pub fn upsert_server(
+    name: &str,
+    command: &str,
+    args: Vec<String>,
+    env: Vec<String>,
+) -> Result<(), String> {
+    let name = name.trim();
+    let command = command.trim();
+    if name.is_empty() {
+        return Err("server 名字不能为空".into());
+    }
+    if command.is_empty() {
+        return Err("命令不能为空".into());
+    }
+
+    let mut env_map = HashMap::new();
+    for pair in env {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("环境变量要写成 KEY=VALUE：{pair}"))?;
+        env_map.insert(k.trim().to_string(), v.trim().to_string());
+    }
+
+    let mut cfg = load_own();
+    cfg.insert(
+        name.to_string(),
+        ServerConfig {
+            command: command.to_string(),
+            args,
+            env: env_map,
+        },
+    );
+    save_own(&cfg)?;
+    // 配置变了，已连的连接作废，下次建 harness 时重连。
+    connections().lock().unwrap().clear();
+    Ok(())
+}
+
+/// 删一个 server。只删本 app 自己配置里的。
+pub fn remove_server(name: &str) -> Result<(), String> {
+    let mut cfg = load_own();
+    if cfg.remove(name).is_none() {
+        return Err(format!("自己的配置里没有这个 server：{name}"));
+    }
+    save_own(&cfg)?;
+    connections().lock().unwrap().clear();
+    Ok(())
+}
+
+/// 某个 server 的工具名列表（已连接时才有）。
+pub fn tools_of(name: &str) -> Vec<String> {
+    connections()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| c.tools.clone())
+        .unwrap_or_default()
+}
+
 /// 一个 MCP 工具，包成 `AgentTool`。
 struct McpTool {
     /// 暴露给模型的名字：`mcp__<server>__<tool>`。

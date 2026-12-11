@@ -61,27 +61,40 @@ function Segmented(props: {
                 gap: 5,
                 height: 32,
                 borderRadius: 9,
-                backgroundColor: on ? token("card") : "transparent",
+                // 选中：亮底 + 描边 + 粗字，跟未选中拉开差距。
+                backgroundColor: on ? token("background") : "transparent",
+                borderWidth: on ? 1 : 0,
+                borderColor: on ? token("border") : "transparent",
               }}
             >
               <Text
                 style={{
                   fontSize: 13,
-                  fontWeight: on ? "600" : "500",
+                  fontWeight: on ? "700" : "500",
                   color: on ? token("foreground") : token("muted-foreground"),
                 }}
               >
                 {it.label}
               </Text>
               {it.count !== undefined && it.count > 0 ? (
-                <Text
+                <View
                   style={{
-                    fontSize: 11,
-                    color: on ? token("muted-foreground") : token("muted-foreground"),
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 7,
+                    backgroundColor: on ? token("primary") : token("border"),
                   }}
                 >
-                  {it.count}
-                </Text>
+                  <Text
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: "600",
+                      color: on ? token("primary-foreground") : token("muted-foreground"),
+                    }}
+                  >
+                    {it.count}
+                  </Text>
+                </View>
               ) : null}
             </View>
           );
@@ -209,18 +222,28 @@ function ColorSwatch(props: {
       role="button"
       accessibilityLabel={`配色 ${props.index + 1}`}
       accessibilityState={{ selected: picked }}
+      // 圆点本身 28pt，外面套 36pt 的点击区，手指更容易命中。
       style={{
-        width: 28,
-        height: 28,
-        borderRadius: 14,
+        width: 36,
+        height: 36,
         alignItems: "center",
         justifyContent: "center",
-        backgroundColor: botColor(props.index),
-        borderWidth: picked ? 2.5 : 0,
-        borderColor: token("foreground"),
       }}
     >
-      {picked ? <Glyph name="check" size={12} tint="#FFFFFF" /> : null}
+      <View
+        style={{
+          width: 28,
+          height: 28,
+          borderRadius: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: botColor(props.index),
+          borderWidth: picked ? 2.5 : 0,
+          borderColor: token("foreground"),
+        }}
+      >
+        {picked ? <Glyph name="check" size={12} tint="#FFFFFF" /> : null}
+      </View>
     </View>
   );
 }
@@ -258,8 +281,78 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
   const editingMemory = signal<string | null>(null);
   const draftMemory = signal("");
 
+  // MCP 编辑：`null` 关闭，`""` 新建，其他是正在编辑的 server 名。
+  const mcpEditing = signal<string | null>(null);
+  const mcpName = signal("");
+  const mcpCommand = signal("");
+  const mcpArgs = signal("");
+  const mcpEnv = signal("");
+  /** 展开了工具列表的 server。 */
+  const mcpOpen = signal<string | null>(null);
+  /** 各 server 的工具名，按需拉。 */
+  const mcpTools = signal<Record<string, string[]>>({});
+
   const refreshMcp = () => mcpServers.set(Mcp.servers());
   refreshMcp();
+
+  /** 打开「添加 MCP server」。 */
+  const beginMcpCreate = () => {
+    mcpEditing.set("");
+    mcpName.set("");
+    mcpCommand.set("npx");
+    mcpArgs.set("-y");
+    mcpEnv.set("");
+    error.set("");
+  };
+
+  /** 打开某个 server 的编辑。 */
+  const beginMcpEdit = (name: string) => {
+    const cfg = Mcp.servers().find((x) => x.name === name);
+    mcpEditing.set(name);
+    mcpName.set(name);
+    // 配置里的 command/args/env 从文件读，servers() 只给状态，
+    // 所以这里留空让用户重填——比猜错强。
+    mcpCommand.set("");
+    mcpArgs.set("");
+    mcpEnv.set("");
+    error.set("");
+    void cfg;
+  };
+
+  /** 保存 MCP server。 */
+  const saveMcp = () => {
+    try {
+      const args = mcpArgs()
+        .split("\n")
+        .map((x) => x.trim())
+        .filter((x) => x.length > 0);
+      const env = mcpEnv()
+        .split("\n")
+        .map((x) => x.trim())
+        .filter((x) => x.length > 0);
+      Mcp.upsert(mcpName(), mcpCommand(), args, env);
+      refreshMcp();
+      mcpEditing.set(null);
+      error.set("");
+    } catch (e) {
+      error.set(String(e));
+    }
+  };
+
+  /** 展开/收起某个 server 的工具列表。 */
+  const toggleMcpTools = (name: string) => {
+    if (mcpOpen() === name) {
+      mcpOpen.set(null);
+      return;
+    }
+    mcpOpen.set(name);
+    try {
+      const list = Mcp.tools(name);
+      mcpTools.set({ ...mcpTools(), [name]: list });
+    } catch {
+      mcpTools.set({ ...mcpTools(), [name]: [] });
+    }
+  };
 
   /** 模型下拉的选项：默认 + 全部模型，按 provider 分组。 */
   const modelItems = (): SelectItem[] => {
@@ -475,10 +568,34 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
         {/* MCP */}
         <If when={tab() === "mcp"}>
           <View style={{ gap: 10 }}>
-            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
-              读 ~/.rpi-bot/mcp.json、~/.perch/mcp.json、~/.cursor/mcp.json。
-              连上后它的工具会出现在 Bot 的工具列表里。
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <Text style={{ flex: 1, fontSize: 12.5, color: token("muted-foreground") }}>
+                增删改写 ~/.rpi-bot/mcp.json（优先级最高）。
+                连上后它的工具会出现在 Bot 的工具列表里。
+              </Text>
+              <View
+                onPress={beginMcpCreate}
+                role="button"
+                accessibilityLabel="添加 MCP server"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  height: 30,
+                  paddingHorizontal: 12,
+                  borderRadius: 15,
+                  backgroundColor: token("primary"),
+                }}
+              >
+                <Glyph name="plus" size={12} tint={token("primary-foreground")} />
+                <Text
+                  style={{ fontSize: 12.5, fontWeight: "600", color: token("primary-foreground") }}
+                >
+                  添加
+                </Text>
+              </View>
+            </View>
+
             <If
               when={mcpServers().length > 0}
               else={
@@ -486,8 +603,8 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                   <Card
                     color={token("muted-foreground")}
                     glyph="terminal"
-                    title="没有配置 MCP server"
-                    note="在 ~/.rpi-bot/mcp.json 里加 servers 字段"
+                    title="还没有 MCP server"
+                    note="点右上「添加」接一个外部工具服务"
                   />
                 </Grid>
               }
@@ -496,17 +613,102 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                 <Each of={mcpServers()} key={(s) => s.name}>
                   {(item) => {
                     const s = item();
+                    const open = mcpOpen() === s.name;
+                    const tools = mcpTools()[s.name] ?? [];
                     return (
                       <Card
                         color={s.connected ? "#12B886" : token("muted-foreground")}
                         glyph="terminal"
                         title={s.name}
                         note={
-                          s.connected ? `${s.toolCount} 个工具可用` : "未连接（下次建会话时重试）"
+                          s.connected
+                            ? `${s.toolCount} 个工具可用`
+                            : "未连接（下次建会话时重试）"
                         }
                         badge={s.connected ? "已连接" : "未连接"}
                         badgeTone={s.connected ? "on" : "off"}
-                      />
+                        action={open ? "收起" : "工具"}
+                        onAction={() => toggleMcpTools(s.name)}
+                      >
+                        <View style={{ flexDirection: "row", gap: 6 }}>
+                          <View
+                            onPress={() => beginMcpEdit(s.name)}
+                            role="button"
+                            accessibilityLabel={`编辑 ${s.name}`}
+                            style={{
+                              height: 26,
+                              paddingHorizontal: 10,
+                              borderRadius: 13,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: token("muted"),
+                            }}
+                          >
+                            <Text style={{ fontSize: 11.5, color: token("foreground") }}>
+                              编辑
+                            </Text>
+                          </View>
+                          <View
+                            onPress={() => {
+                              try {
+                                Mcp.remove(s.name);
+                                refreshMcp();
+                                error.set("");
+                              } catch (e) {
+                                error.set(String(e));
+                              }
+                            }}
+                            role="button"
+                            accessibilityLabel={`删除 ${s.name}`}
+                            style={{
+                              height: 26,
+                              paddingHorizontal: 10,
+                              borderRadius: 13,
+                              alignItems: "center",
+                              justifyContent: "center",
+                              backgroundColor: token("muted"),
+                            }}
+                          >
+                            <Text style={{ fontSize: 11.5, color: token("destructive") }}>
+                              删除
+                            </Text>
+                          </View>
+                        </View>
+
+                        <If when={open}>
+                          <View
+                            style={{
+                              borderRadius: 8,
+                              backgroundColor: token("muted"),
+                              padding: 8,
+                              gap: 3,
+                            }}
+                          >
+                            <If
+                              when={tools.length > 0}
+                              else={
+                                <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+                                  还没有连上，看不到工具列表。
+                                </Text>
+                              }
+                            >
+                              <Each of={tools} key={(t) => t}>
+                                {(t) => (
+                                  <Text
+                                    style={{
+                                      fontSize: 11.5,
+                                      fontFamily: "monospace",
+                                      color: token("foreground"),
+                                    }}
+                                  >
+                                    {t()}
+                                  </Text>
+                                )}
+                              </Each>
+                            </If>
+                          </View>
+                        </If>
+                      </Card>
                     );
                   }}
                 </Each>
@@ -660,6 +862,202 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
         ) : null}
       </Scroll>
 
+      {/* MCP 编辑弹层 */}
+      <If when={mcpEditing() !== null}>
+        <>
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.4)",
+          }}
+        />
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+        >
+          <View
+            style={{
+              width: props.wide ? 480 : "100%",
+              maxHeight: "88%",
+              borderRadius: 18,
+              borderCurve: "continuous",
+              backgroundColor: token("card"),
+              borderWidth: 1,
+              borderColor: token("border"),
+              padding: 16,
+              gap: 12,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <View
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 10,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: "#12B886",
+                }}
+              >
+                <Glyph name="terminal" size={16} tint="#FFFFFF" />
+              </View>
+              <Text
+                style={{ flex: 1, fontSize: 16, fontWeight: "600", color: token("foreground") }}
+              >
+                {mcpEditing() === "" ? "添加 MCP server" : "编辑 MCP server"}
+              </Text>
+              <View
+                onPress={() => mcpEditing.set(null)}
+                role="button"
+                accessibilityLabel="关闭 MCP 编辑"
+                style={{ width: 26, height: 26, alignItems: "center", justifyContent: "center" }}
+              >
+                <Glyph name="close" size={14} tint={token("muted-foreground")} />
+              </View>
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>名字</Text>
+              <Input
+                value={mcpName()}
+                onChange={({ value }) => mcpName.set(value)}
+                accessibilityLabel="MCP 名字"
+                placeholder="fs"
+                style={{
+                  height: 38,
+                  fontSize: 14,
+                  color: token("foreground"),
+                  placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
+                }}
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>命令</Text>
+              <Input
+                value={mcpCommand()}
+                onChange={({ value }) => mcpCommand.set(value)}
+                accessibilityLabel="MCP 命令"
+                placeholder="npx"
+                style={{
+                  height: 38,
+                  fontSize: 14,
+                  color: token("foreground"),
+                  placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
+                }}
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                参数（每行一个）
+              </Text>
+              <Input
+                value={mcpArgs()}
+                onChange={({ value }) => mcpArgs.set(value)}
+                accessibilityLabel="MCP 参数"
+                multiline
+                placeholder={"-y\n@modelcontextprotocol/server-filesystem\n/Users/me/workspace"}
+                style={{
+                  height: 76,
+                  fontSize: 13,
+                  lineHeight: 18,
+                  fontFamily: "monospace",
+                  color: token("foreground"),
+                  placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
+                }}
+              />
+            </View>
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                环境变量（每行 KEY=VALUE）
+              </Text>
+              <Input
+                value={mcpEnv()}
+                onChange={({ value }) => mcpEnv.set(value)}
+                accessibilityLabel="MCP 环境变量"
+                multiline
+                placeholder="API_KEY=..."
+                style={{
+                  height: 60,
+                  fontSize: 13,
+                  lineHeight: 18,
+                  fontFamily: "monospace",
+                  color: token("foreground"),
+                  placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
+                }}
+              />
+            </View>
+
+            <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+              <View style={{ flex: 1 }} />
+              <View
+                onPress={() => mcpEditing.set(null)}
+                role="button"
+                accessibilityLabel="取消 MCP"
+                style={{
+                  height: 34,
+                  paddingHorizontal: 14,
+                  borderRadius: 17,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: token("muted"),
+                }}
+              >
+                <Text style={{ fontSize: 13, color: token("foreground") }}>取消</Text>
+              </View>
+              <View
+                onPress={saveMcp}
+                role="button"
+                accessibilityLabel="保存 MCP"
+                style={{
+                  height: 34,
+                  paddingHorizontal: 16,
+                  borderRadius: 17,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: token("primary"),
+                }}
+              >
+                <Text
+                  style={{ fontSize: 13, fontWeight: "600", color: token("primary-foreground") }}
+                >
+                  保存
+                </Text>
+              </View>
+            </View>
+          </View>
+        </View>
+        </>
+      </If>
+
       {/* Bot 编辑弹层 */}
       <If when={editorOpen()}>
         <>
@@ -760,7 +1158,9 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
 
             <View style={{ gap: 6 }}>
               <Text style={{ fontSize: 12, color: token("muted-foreground") }}>模型</Text>
+              <View style={{ width: "100%" }}>
               <Combobox
+                style={{ width: "100%" }}
                 items={modelItems()}
                 value={[draftModel()]}
                 onChange={({ value }) => draftModel.set(value[0] ?? "")}
@@ -777,9 +1177,14 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                   maxHeight: 320,
                 }}
                 inputStyle={{
+                  width: "100%",
+                  height: 38,
                   color: token("foreground"),
                   fontSize: 13.5,
                   placeholderColor: token("muted-foreground"),
+                  paddingHorizontal: 10,
+                  borderRadius: 9,
+                  backgroundColor: token("muted"),
                 }}
                 // 行和分组标题自己画：默认样式在深色主题下是黑字。
                 renderItem={(e) => (
@@ -822,6 +1227,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                   </View>
                 )}
               />
+              </View>
             </View>
 
             <View style={{ gap: 6 }}>
