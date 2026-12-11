@@ -196,6 +196,35 @@ function Card(props: {
   );
 }
 
+/** 一个配色圆点。 */
+function ColorSwatch(props: {
+  index: number;
+  current: number;
+  onPick: (i: number) => void;
+}) {
+  const picked = props.current === props.index;
+  return (
+    <View
+      onPress={() => props.onPick(props.index)}
+      role="button"
+      accessibilityLabel={`配色 ${props.index + 1}`}
+      accessibilityState={{ selected: picked }}
+      style={{
+        width: 28,
+        height: 28,
+        borderRadius: 14,
+        alignItems: "center",
+        justifyContent: "center",
+        backgroundColor: botColor(props.index),
+        borderWidth: picked ? 2.5 : 0,
+        borderColor: token("foreground"),
+      }}
+    >
+      {picked ? <Glyph name="check" size={12} tint="#FFFFFF" /> : null}
+    </View>
+  );
+}
+
 /** 卡片网格：宽屏两列，窄屏一列。 */
 function Grid(props: { children: any }) {
   return (
@@ -273,6 +302,11 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
   };
 
   const save = () => {
+    console.log("[save] draft =", JSON.stringify({
+      name: draftName(), subtitle: draftSubtitle(), color: draftColor(),
+      model: draftModel(), creating: creating(),
+      editingId: editing()?.id ?? null,
+    }));
     try {
       if (creating()) {
         Bots.create(draftName(), draftSubtitle(), draftPrompt(), draftColor(), draftModel());
@@ -628,6 +662,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
 
       {/* Bot 编辑弹层 */}
       <If when={editorOpen()}>
+        <>
         <View
           style={{
             position: "absolute",
@@ -640,21 +675,22 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
             justifyContent: "center",
             padding: 20,
           }}
-          onPress={() => {
-            editing.set(null);
-            creating.set(false);
-          }}
         />
         <View
-          onPress={() => {}}
           style={{
             position: "absolute",
-            left: props.wide ? "50%" : 12,
-            right: props.wide ? undefined : 12,
-            top: props.wide ? "50%" : undefined,
-            bottom: props.wide ? undefined : 12,
-            width: props.wide ? 460 : undefined,
-            transform: props.wide ? "translate(-50%, -50%)" : undefined,
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+        >
+        <View
+          style={{
+            width: props.wide ? 460 : "100%",
             maxHeight: "88%",
             borderRadius: 18,
             borderCurve: "continuous",
@@ -683,12 +719,13 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
             </View>
           </View>
 
-          <Scroll style={{ maxHeight: 480 }} contentClass="gap-3">
+          <View style={{ gap: 12 }}>
             <View style={{ gap: 6 }}>
               <Text style={{ fontSize: 12, color: token("muted-foreground") }}>名字</Text>
               <Input
                 value={draftName()}
                 onChange={({ value }) => draftName.set(value)}
+                accessibilityLabel="Bot 名字"
                 placeholder="研究员"
                 style={{
                   height: 38,
@@ -707,6 +744,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
               <Input
                 value={draftSubtitle()}
                 onChange={({ value }) => draftSubtitle.set(value)}
+                accessibilityLabel="Bot 说明"
                 placeholder="把好奇变成答案"
                 style={{
                   height: 38,
@@ -729,55 +767,74 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                 placeholder="选一个模型"
                 accessibilityLabel="模型"
                 cleanable
-                // 默认样式在深色主题下是黑字，显式给主题色。
-                itemStyle={{
-                  color: token("foreground"),
-                  fontSize: 13.5,
+                // 列表限高，32 个模型不撑满屏幕。
+                listStyle={{ maxHeight: 280, backgroundColor: token("card") }}
+                popupStyle={{
+                  backgroundColor: token("card"),
+                  borderWidth: 1,
+                  borderColor: token("border"),
+                  borderRadius: 10,
+                  maxHeight: 320,
                 }}
                 inputStyle={{
                   color: token("foreground"),
                   fontSize: 13.5,
                   placeholderColor: token("muted-foreground"),
                 }}
-                listStyle={{ backgroundColor: token("card") }}
-                popupStyle={{
-                  backgroundColor: token("card"),
-                  borderWidth: 1,
-                  borderColor: token("border"),
-                  borderRadius: 10,
-                }}
+                // 行和分组标题自己画：默认样式在深色主题下是黑字。
+                renderItem={(e) => (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        flex: 1,
+                        fontSize: 13.5,
+                        color: e.disabled
+                          ? token("muted-foreground")
+                          : token("foreground"),
+                      }}
+                    >
+                      {e.title}
+                    </Text>
+                    {draftModel() === e.value ? (
+                      <Glyph name="check" size={13} tint={token("primary")} />
+                    ) : null}
+                  </View>
+                )}
+                renderGroup={(g) => (
+                  <View style={{ paddingHorizontal: 10, paddingTop: 8, paddingBottom: 4 }}>
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "600",
+                        color: token("muted-foreground"),
+                      }}
+                    >
+                      {g.title}
+                    </Text>
+                  </View>
+                )}
               />
             </View>
 
             <View style={{ gap: 6 }}>
               <Text style={{ fontSize: 12, color: token("muted-foreground") }}>配色</Text>
               <View style={{ flexDirection: "row", gap: 7 }}>
-                <Each of={[0, 1, 2, 3, 4, 5, 6, 7]}>
-                  {(item) => {
-                    const c = item();
-                    const picked = draftColor() === c;
-                    return (
-                      <View
-                        onPress={() => draftColor.set(c)}
-                        role="button"
-                        accessibilityLabel={`配色 ${c + 1}`}
-                        accessibilityState={{ selected: picked }}
-                        style={{
-                          width: 28,
-                          height: 28,
-                          borderRadius: 14,
-                          alignItems: "center",
-                          justifyContent: "center",
-                          backgroundColor: botColor(c),
-                          borderWidth: picked ? 2.5 : 0,
-                          borderColor: token("foreground"),
-                        }}
-                      >
-                        {picked ? <Glyph name="check" size={12} tint="#FFFFFF" /> : null}
-                      </View>
-                    );
-                  }}
-                </Each>
+                <ColorSwatch index={0} current={draftColor()} onPick={draftColor.set} />
+                <ColorSwatch index={1} current={draftColor()} onPick={draftColor.set} />
+                <ColorSwatch index={2} current={draftColor()} onPick={draftColor.set} />
+                <ColorSwatch index={3} current={draftColor()} onPick={draftColor.set} />
+                <ColorSwatch index={4} current={draftColor()} onPick={draftColor.set} />
+                <ColorSwatch index={5} current={draftColor()} onPick={draftColor.set} />
+                <ColorSwatch index={6} current={draftColor()} onPick={draftColor.set} />
+                <ColorSwatch index={7} current={draftColor()} onPick={draftColor.set} />
               </View>
             </View>
 
@@ -786,6 +843,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
               <Input
                 value={draftPrompt()}
                 onChange={({ value }) => draftPrompt.set(value)}
+                accessibilityLabel="Bot 提示词"
                 multiline
                 placeholder="你是一位…"
                 style={{
@@ -801,7 +859,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                 }}
               />
             </View>
-          </Scroll>
+          </View>
 
           <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
             <If when={!creating()}>
@@ -861,6 +919,8 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
             </View>
           </View>
         </View>
+        </View>
+        </>
       </If>
     </View>
   );

@@ -44,7 +44,9 @@ async function cleanupLeftovers() {
       b.name.startsWith("审批测试") ||
       b.name.startsWith("模型测试") ||
       b.name.startsWith("测试助手") ||
-      b.name.startsWith("独占助手")
+      b.name.startsWith("独占助手") ||
+      b.name.startsWith("续跑") ||
+      b.name.startsWith("UI探针")
     ) {
       Bots.remove(b.id);
     }
@@ -441,8 +443,12 @@ test("群聊批准后继续整轮：后面的 Bot 自动接上", async () => {
   await cleanupLeftovers();
   Approvals.reset();
 
-  // 建一个两 Bot 的群：开发（会跑危险命令）+ 小管家（后面接上）
-  const g = Groups.create("续跑测试群", ["coder", "assistant"]);
+  // 用新建的 Bot：旧 Bot（coder/assistant）的会话里堆满历史，
+  // 模型会被带偏而不调工具，测试就卡在等审批上。
+  const { Bots } = await import("rpi-bot-native");
+  const b1 = Bots.create("续跑甲", "", "严格按用户指令调用工具。", 4, "");
+  const b2 = Bots.create("续跑乙", "", "严格按用户指令调用工具。", 5, "");
+  const g = Groups.create("续跑测试群", [b1.id, b2.id]);
   Bridge.selectGroup(g.id);
 
   // 让第一个 Bot 跑需要审批的命令
@@ -455,10 +461,10 @@ test("群聊批准后继续整轮：后面的 Bot 自动接上", async () => {
   console.log("=== PENDING ===", JSON.stringify(pending.map((p) => ({ bot: p.botId, tool: p.tool }))));
   expect(pending.length).toBeGreaterThan(0);
 
-  const item = pending.find((p) => p.botId === "coder");
+  const item = pending.find((p) => p.botId === b1.id);
   expect(item).toBeTruthy();
 
-  // 批准：应该让 coder 做完，然后自动让 assistant 接上
+  // 批准：应该让被拦的 Bot 做完，然后自动让下一个接上
   await Approvals.approve(item!.id);
 
   // 等文件出现（coder 的 sudo touch 真的执行了）
@@ -473,6 +479,8 @@ test("群聊批准后继续整轮：后面的 Bot 自动接上", async () => {
   Groups.remove(g.id);
   Approvals.reset();
   Tasks.clear(g.id);
+  Bots.remove(b1.id);
+  Bots.remove(b2.id);
 }, 240000);
 
 test("记忆：三层隔离与可见性", async () => {
@@ -599,3 +607,109 @@ test("Pi 主 Bot：默认存在且排第一", async () => {
   expect(list.some((b) => b.id === "researcher")).toBe(true);
   expect(list.some((b) => b.id === "coder")).toBe(true);
 }, 60000);
+
+test("Bot 编辑弹层：配色和模型都能点且保存生效", async () => {
+  const { Bots } = await import("rpi-bot-native");
+  const b = Bots.create("UI探针", "测试", "你是探针", 0, "");
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+
+  await app.press("设置");
+  await new Promise((r) => setTimeout(r, 300));
+  await app.press("UI探针 >> nth=0");
+  await new Promise((r) => setTimeout(r, 300));
+
+  // 弹层开了吗
+  const t = app.texts();
+  console.log("弹层:", t.includes("编辑 Bot"), "| 配色标签:", t.includes("配色"));
+
+  // 点配色 5
+  await app.press("配色 5");
+  await new Promise((r) => setTimeout(r, 200));
+
+  // 打开模型下拉
+  await app.press("模型 >> nth=1");
+  await new Promise((r) => setTimeout(r, 400));
+  const after = app.texts();
+  console.log("下拉里出现模型了吗:", after.includes("Kimi 3"), "| 出现 provider 了吗:", after.includes("kimi-code"));
+
+  await app.press("Kimi 3");
+  await new Promise((r) => setTimeout(r, 300));
+
+  await app.press("保存");
+  await new Promise((r) => setTimeout(r, 400));
+
+  const saved = Bots.list().find((x) => x.id === b.id);
+  console.log("保存后:", JSON.stringify({ color: saved?.color, model: saved?.modelId }));
+
+  Bots.remove(b.id);
+  expect(saved?.color).toBe(4);
+  expect(saved?.modelId).toBe("kimi-code/kimi-3");
+}, 60000);
+
+test("弹层：改名字/配色/模型都能保存", async () => {
+  const { Bots } = await import("rpi-bot-native");
+  const uniq = `探针${Date.now()}`;
+  const b = Bots.create(uniq, "原说明", "原提示词", 0, "");
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+
+  await app.press("设置");
+  await new Promise((r) => setTimeout(r, 300));
+  await app.press(`${uniq} >> nth=0`);
+  await new Promise((r) => setTimeout(r, 300));
+
+  // 改名字（replace 清空原值）
+  await app.type("Bot 名字", "改过的名字");
+  await new Promise((r) => setTimeout(r, 200));
+
+  // 改配色
+  await app.press("配色 6");
+  await new Promise((r) => setTimeout(r, 200));
+
+  // 改模型
+  await app.press("模型 >> nth=1");
+  await new Promise((r) => setTimeout(r, 400));
+  await app.press("Kimi 3");
+  await new Promise((r) => setTimeout(r, 300));
+
+  await app.press("保存");
+  await new Promise((r) => setTimeout(r, 500));
+
+  const saved = Bots.list().find((x) => x.id === b.id);
+  console.log("落盘:", JSON.stringify({ name: saved?.name, color: saved?.color, model: saved?.modelId }));
+
+  Bots.remove(b.id);
+  expect(saved?.name).toContain("改过的名字");
+  expect(saved?.color).toBe(5);
+  expect(saved?.modelId).toBe("kimi-code/kimi-3");
+}, 40000);
+
+test("+ 号开新对话：清空消息", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+
+  // 点侧边栏的「研究员」切过去（点 UI，不调 Bridge）
+  await app.press("研究员 >> nth=0");
+  await new Promise((r) => setTimeout(r, 400));
+
+  // 发一条消息
+  await app.type("给 研究员 发消息", "记住数字 42");
+  await app.press("发送");
+
+  // 等这轮结束（「插话」消失）
+  for (let i = 0; i < 160; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (!app.texts().includes("插话")) break;
+  }
+  const before = app.texts();
+  const marker = "记住数字 42";
+  console.log("发消息后:", before.length, "| 有消息:", before.some((t) => t.includes(marker)));
+
+  // 点 + 号
+  await app.press("新对话");
+  await new Promise((r) => setTimeout(r, 600));
+
+  const after = app.texts();
+  console.log("点 + 后:", after.length, "| 还有消息:", after.some((t) => t.includes(marker)));
+
+  // 只看我们自己发的那条消息，不看 token 计数里的数字
+  expect(after.some((t) => t.includes(marker))).toBe(false);
+}, 120000);

@@ -598,6 +598,21 @@ pub fn current_group() -> String {
 }
 
 /// 取某个 Bot 的 harness（按 bot id，不受当前选中影响）。
+/// 开新对话：丢掉这个 Bot 的 harness，下次用会建一个全新会话。
+///
+/// 只清缓存的 harness，不动磁盘上的会话文件——用户可能还想翻旧记录。
+/// 群里则是清掉所有成员的 harness，让整轮从头开始。
+pub fn reset_session(bot_id: &str) -> Result<(), String> {
+    let inner = inner();
+    let mut map = inner.harnesses.lock().unwrap();
+    if bot_id.is_empty() {
+        map.clear();
+    } else {
+        map.remove(bot_id);
+    }
+    Ok(())
+}
+
 fn harness_for_bot(bot_id: &str) -> Result<Arc<AgentHarness>, String> {
     let inner = inner();
     if let Some(h) = inner.harnesses.lock().unwrap().get(bot_id) {

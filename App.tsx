@@ -443,6 +443,13 @@ function App() {
 
   const newChat = () => {
     if (running()) return;
+    // 真开新会话：丢掉 harness，Bot 不再记得之前说过的话。
+    // 群里清全部成员的，私聊只清当前 Bot 的。
+    try {
+      Bridge.newSession(inGroup() ? "" : currentBot());
+    } catch {
+      // 清缓存失败不该挡住 UI 重置。
+    }
     setMessages([]);
     Tasks.clear(sessionKey());
     Changes.clear(sessionKey());
@@ -451,6 +458,7 @@ function App() {
     fileChanges.set([]);
     changesHidden.set(false);
     drawer.set(false);
+    following.set(true);
   };
 
   const canSend = () => draft().trim().length > 0 && !running();

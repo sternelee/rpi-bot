@@ -128,6 +128,11 @@ impl Bridge {
     pub async fn send_group(text: String) -> Result<String, String> {
         runtime::send_group_prompt(text).await
     }
+
+    /// 开新对话：丢掉这个 Bot（或全部）的 harness，下次用会建新会话。
+    pub fn new_session(bot_id: String) -> Result<(), String> {
+        runtime::reset_session(&bot_id)
+    }
 }
 
 /// Bot 档案管理：列表、新建、修改、删除。
