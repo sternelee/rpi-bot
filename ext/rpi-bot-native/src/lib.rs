@@ -12,6 +12,7 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+pub mod a2ui;
 pub mod approval;
 pub mod bots;
 pub mod bridge;
@@ -50,7 +51,8 @@ fn native(registry: &mut Registry) {
         .module::<Tasks>()
         .module::<Models>()
         .module::<Changes>()
-        .module::<Memories>();
+        .module::<Memories>()
+        .module::<A2ui>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -382,6 +384,35 @@ impl Mcp {
     /// 某个 server 的配置详情，给编辑弹层回填。找不到返回 null。
     pub fn config(name: String) -> Option<McpConfig> {
         mcp::config_of(&name)
+    }
+}
+
+/// A2UI：对话里的原生交互界面。模型通过 `a2ui` 工具生成，这里是不经过模型的入口。
+#[module]
+pub struct A2ui;
+
+#[module]
+impl A2ui {
+    /// 渲染端支持的协议版本、组件和函数（协议里的 a2uiRendererCapabilities），一段 JSON。
+    pub fn capabilities() -> String {
+        a2ui::capabilities_json()
+    }
+
+    /// 直接给某个会话发一批 A2UI 1.0 消息（JSON 数组），不经过模型。
+    /// 返回处理报告；有消息没生效时报告里会写明是哪条、为什么。
+    pub fn emit(session_id: String, messages_json: String) -> Result<String, String> {
+        a2ui::emit(session_id, messages_json)
+    }
+
+    /// 用户在界面上做了操作：把这条 action 消息（完整信封的 JSON）交给
+    /// 生成这个界面的 Bot，它会接着跑一轮。返回 run id。
+    pub async fn action(session_id: String, action_json: String) -> Result<String, String> {
+        runtime::a2ui_action(session_id, action_json).await
+    }
+
+    /// 开新对话：这个会话里生成过的界面都不再接受操作。
+    pub fn forget(session_id: String) {
+        a2ui::forget_session(&session_id);
     }
 }
 

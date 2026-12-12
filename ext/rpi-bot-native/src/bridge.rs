@@ -202,6 +202,25 @@ impl UiDelta {
         self
     }
 
+    /// 一条 A2UI 消息（agent → 渲染端）。`call_id` 是 surfaceId，
+    /// `detail` 是完整的 1.0 消息 JSON，`speaker` 是生成它的 Bot。
+    pub(crate) fn a2ui(
+        session_id: &str,
+        surface_id: &str,
+        message_json: &str,
+        bot_id: &str,
+    ) -> Self {
+        Self {
+            kind: "a2ui".into(),
+            session_id: session_id.into(),
+            text: String::new(),
+            call_id: surface_id.into(),
+            is_error: false,
+            detail: message_json.into(),
+            speaker: bot_id.into(),
+        }
+    }
+
     fn lagged(session_id: &str, dropped: u64) -> Self {
         Self {
             kind: "lagged".into(),
@@ -261,7 +280,19 @@ pub(crate) fn spawn_pump_for(
     let tx = channel().clone();
     // 新一轮 pump：重置收尾标记（群聊里每个 Bot 一个 pump，各自跟踪）。
     begin_turn(&session_id);
+    // A2UI 渐进渲染：a2ui 工具的参数还在流式生成时，就把其中已经完整的
+    // 界面消息先推出去（crate::a2ui::stream_delta）。私聊的 pump 没有说话人，
+    // 归属算在当前选中的 Bot 上。
+    let ui_bot = if speaker.is_empty() {
+        crate::runtime::current_bot()
+    } else {
+        speaker.clone()
+    };
+    let ui_bot_name = crate::bots::find(&ui_bot)
+        .map(|b| b.name)
+        .unwrap_or_default();
     tokio::spawn(async move {
+        let mut ui_bufs: HashMap<(String, usize), String> = HashMap::new();
         loop {
             let ev = match rx.recv().await {
                 Ok(ev) => ev,
@@ -274,6 +305,7 @@ pub(crate) fn spawn_pump_for(
 
             match ev {
                 AgentEvent::MessageUpdate {
+                    message_id,
                     assistant_message_event,
                     ..
                 } => {
@@ -282,6 +314,31 @@ pub(crate) fn spawn_pump_for(
                     }
                     if let Some(t) = delta_thinking(&assistant_message_event) {
                         let _ = tx.send(UiDelta::thinking(&session_id, t).with_speaker(&speaker));
+                    }
+                    // a2ui 工具的参数还没写完：把其中已经完整的界面消息先推出去。
+                    if let AssistantMessageEvent::ToolCallDelta {
+                        content_index,
+                        delta,
+                        partial,
+                    } = &*assistant_message_event
+                    {
+                        if let Some((call_id, call_name)) =
+                            crate::a2ui::tool_call_at(partial, *content_index)
+                        {
+                            crate::a2ui::stream_delta(
+                                &mut ui_bufs,
+                                message_id.as_deref().unwrap_or_default(),
+                                *content_index,
+                                delta,
+                                call_id,
+                                call_name,
+                                &crate::a2ui::Target {
+                                    session_id: &session_id,
+                                    bot_id: &ui_bot,
+                                    bot_name: &ui_bot_name,
+                                },
+                            );
+                        }
                     }
                 }
                 AgentEvent::ToolExecutionStart {

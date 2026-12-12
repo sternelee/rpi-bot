@@ -19,7 +19,20 @@ import {
 } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { Window } from "nsh/desktop";
-import { Approvals, Bots, Bridge, Changes, Groups, Tasks, type BotProfile, type FileChange, type Group, type TaskItem, type UiDelta } from "rpi-bot-native";
+import {
+  Approvals,
+  A2ui,
+  Bots,
+  Bridge,
+  Changes,
+  Groups,
+  Tasks,
+  type BotProfile,
+  type FileChange,
+  type Group,
+  type TaskItem,
+  type UiDelta,
+} from "rpi-bot-native";
 import { BotAvatar, BotRow } from "./src/chat/avatar";
 import { Glyph } from "./src/chat/glyphs";
 import {
@@ -40,6 +53,8 @@ import { GroupEditor } from "./src/chat/group-editor";
 import { ChangesPanel } from "./src/chat/changes-panel";
 import { TaskPanel } from "./src/chat/task-panel";
 import { SettingsScreen } from "./src/chat/settings";
+import { A2uiSurface } from "./src/chat/a2ui";
+import { a2uiStore, type A2uiAction } from "./src/chat/a2ui-core";
 
 type ToolState = "running" | "done" | "failed";
 
@@ -63,6 +78,8 @@ interface Message {
   tools: ToolItem[];
   /** 这条回复里被拦下、等用户确认的危险调用。 */
   approvals: ApprovalItem[];
+  /** 这条回复里生成的 A2UI 界面（surfaceId），按出现顺序。之后被原地更新的界面仍留在这里。 */
+  surfaces: string[];
   status: "streaming" | "done" | "error" | "stopped";
   error?: string;
 }
@@ -154,6 +171,10 @@ function App() {
   const liveThinkingSeconds = signal<number | null>(null);
   const liveTools = signal<ToolItem[]>([]);
   const liveApprovals = signal<ApprovalItem[]>([]);
+  /** 这一轮生成的 A2UI 界面。 */
+  const liveSurfaces = signal<string[]>([]);
+  /** 界面动作失败时留底的信封：那条错误消息上的「重试」重发它，而不是发一句「重试」。 */
+  const failedAction = signal<{ id: string; action: A2uiAction } | null>(null);
   const liveSpeaker = signal("");
 
   let pendingText = "";
@@ -195,7 +216,8 @@ function App() {
     const thinking = liveThinking() + pendingThinking;
     pendingText = "";
     pendingThinking = "";
-    if (!text && !thinking && !error) return;
+    // 只生成了界面、没有文字的一轮，也要落成一条消息。
+    if (!text && !thinking && !error && liveSurfaces().length === 0) return;
 
     const seconds =
       liveThinkingSeconds() ??
@@ -213,6 +235,7 @@ function App() {
         t.state === "running" ? { ...t, state: "failed" as ToolState } : t,
       ),
       approvals: liveApprovals(),
+      surfaces: liveSurfaces(),
       status,
       error,
     };
@@ -226,6 +249,7 @@ function App() {
     liveThinking.set("");
     liveTools.set([]);
     liveApprovals.set([]);
+    liveSurfaces.set([]);
     liveThinkingSeconds.set(null);
   };
 
@@ -246,17 +270,47 @@ function App() {
     }
   };
 
+  /** 群聊里换人说话时，先把上一个人的内容冻结成一条消息，再把说话人切过去。 */
+  const switchSpeaker = (who: string) => {
+    if (!who || who === liveSpeaker()) return;
+    if (liveSpeaker() && (liveText() || pendingText)) {
+      freezeSpeaker(liveSpeaker(), "done");
+    }
+    liveSpeaker.set(who);
+  };
+
+  /**
+   * 把一个界面挂进对话：正在生成时挂到当前这条回复上，否则单独成一条消息。
+   * 同一个界面在一个会话里只挂一次——之后它原地更新，模型重发 createSurface 也不重复。
+   */
+  const attachSurface = (surfaceId: string) => {
+    if (liveSurfaces().includes(surfaceId)) return;
+    if (messages().some((m) => m.surfaces.includes(surfaceId))) return;
+    if (running() && liveId() !== null) {
+      liveSurfaces.set([...liveSurfaces(), surfaceId]);
+      return;
+    }
+    setMessages([
+      ...messages(),
+      {
+        id: nextId(),
+        role: "assistant",
+        text: "",
+        thinking: "",
+        thinkingOpen: false,
+        thinkingSeconds: null,
+        tools: [],
+        approvals: [],
+        surfaces: [surfaceId],
+        status: "done",
+      },
+    ]);
+  };
+
   const apply = (deltas: UiDelta[]) => {
     for (const d of deltas) {
       if (d.kind === "text") {
-        // 群聊里换人说话时，先把上一个人的内容冻结成一条消息。
-        const who = d.speaker || "";
-        if (who && who !== liveSpeaker()) {
-          if (liveSpeaker() && (liveText() || pendingText)) {
-            freezeSpeaker(liveSpeaker(), "done");
-          }
-          liveSpeaker.set(who);
-        }
+        switchSpeaker(d.speaker || "");
         pendingText += d.text;
         flush();
       } else if (d.kind === "thinking") {
@@ -317,6 +371,24 @@ function App() {
         if (!liveApprovals().some((a) => a.id === item.id)) {
           liveApprovals.set([...liveApprovals(), item]);
         }
+      } else if (d.kind === "a2ui") {
+        // A2UI 消息：交给内核更新 surface。新界面挂到当前这条回复上；
+        // 别的会话的界面只更新数据，等切过去时再显示。
+        let msg: unknown = null;
+        try {
+          msg = JSON.parse(d.detail);
+        } catch {
+          msg = null;
+        }
+        if (msg && typeof msg === "object") {
+          const res = a2uiStore.apply(d.sessionId, msg);
+          if (res.kind === "error") {
+            console.warn("[a2ui]", res.error);
+          } else if (d.sessionId === sessionKey()) {
+            switchSpeaker(d.speaker || "");
+            if (res.kind === "createSurface") attachSurface(res.surfaceId);
+          }
+        }
       } else if (d.kind === "usage") {
         const parts = d.detail.split(",");
         usage.update((u) => ({
@@ -349,25 +421,19 @@ function App() {
     }
   };
 
-  const send = async (text?: string) => {
-    const body = (text ?? draft()).trim();
-    if (!body || running()) return;
+  // 事件泵常驻：不用等用户先发消息，Rust 侧主动推上来的东西（比如程序生成的界面）也能到 UI。
+  void pump();
 
-    const userId = nextId();
-    const assistantId = nextId();
-
-    setMessages([
-      ...messages(),
-      { id: userId, role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], status: "done" },
-    ]);
-    draft.set("");
+  /** 开始一轮：重置 live 状态，接下来这条助手消息用它流式显示。 */
+  const beginTurn = () => {
     running.set(true);
-    liveId.set(assistantId);
+    liveId.set(nextId());
     liveText.set("");
     liveThinking.set("");
     liveThinkingOpen.set(false);
     liveTools.set([]);
     liveApprovals.set([]);
+    liveSurfaces.set([]);
     liveThinkingSeconds.set(null);
     following.set(true);
     thinkStartedAt = 0;
@@ -375,8 +441,65 @@ function App() {
     pendingThinking = "";
     runStartedAt = Date.now();
     usage.set({ requests: 0, input: 0, output: 0, tools: 0, ms: 0 });
-
     void pump();
+  };
+
+  /**
+   * Rust 侧说这一轮结束了，但 UI 只认 turnDone。正常时 turnDone 已经由 pump
+   * 送进（AgentEnd → freeze），这里只剩极短时间差；若 pump 失联（settle
+   * barrier 扣住 AgentEnd 等）turnDone 永远不来，loading 和光标就永远
+   * 挂着——宽限 1.5s 还挂着就强制收尾。
+   */
+  const settleSoon = () => {
+    const sid = liveId();
+    if (sid === null || !running()) return;
+    setTimeout(() => {
+      if (liveId() === sid && running()) freeze("done");
+    }, 1500);
+  };
+
+  /** 用户在 A2UI 界面上做了操作：显示成一条用户消息，再让生成这个界面的 Bot 接着处理。 */
+  const act = async (action: A2uiAction) => {
+    if (running()) return;
+    setMessages([
+      ...messages(),
+      {
+        id: nextId(),
+        role: "user",
+        text: action.display,
+        thinking: "",
+        thinkingOpen: false,
+        thinkingSeconds: null,
+        tools: [],
+        approvals: [],
+        surfaces: [],
+        status: "done",
+      },
+    ]);
+    beginTurn();
+    try {
+      await A2ui.action(sessionKey(), JSON.stringify(action.envelope));
+    } catch (e) {
+      // 留底：冻结出来的那条错误消息的 id 就是 liveId，「重试」时按它找回信封。
+      const failedId = liveId();
+      if (failedId) failedAction.set({ id: failedId, action });
+      if (liveId()) freeze("error", String(e));
+      else running.set(false);
+      return;
+    }
+    settleSoon();
+  };
+
+  const send = async (text?: string) => {
+    const body = (text ?? draft()).trim();
+    if (!body || running()) return;
+
+    setMessages([
+      ...messages(),
+      { id: nextId(), role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "done" },
+    ]);
+    draft.set("");
+    beginTurn();
 
     try {
       if (inGroup()) await Bridge.sendGroup(body);
@@ -386,18 +509,14 @@ function App() {
       else running.set(false);
       return;
     }
-    // send 返回 = Rust 侧整轮已结束。正常时 turnDone 已由 pump 送进
-    // （AgentEnd → freeze），这里只剩极短时间差。若 pump 失联（settle
-    // barrier 扣住 AgentEnd 等）turnDone 永远不来，loading 和光标
-    // 就永远挂着——宽限 1.5s 后还挂着就强制收尾。
-    const sid = liveId();
-    if (sid !== null && running()) {
-      setTimeout(() => {
-        if (liveId() === sid && running()) {
-          freeze("done");
-        }
-      }, 1500);
-    }
+    settleSoon();
+  };
+
+  /** 错误行的重试：界面动作失败就重发那条动作，普通的一轮失败才发「重试」。 */
+  const retry = (messageId: string) => {
+    const failed = failedAction();
+    if (failed && failed.id === messageId) void act(failed.action);
+    else void send("重试");
   };
 
   const steer = async () => {
@@ -406,14 +525,14 @@ function App() {
     draft.set("");
     setMessages([
       ...messages(),
-      { id: nextId(), role: "user", text: `（插话）${body}`, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], status: "done" },
+      { id: nextId(), role: "user", text: `（插话）${body}`, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "done" },
     ]);
     try {
       await Bridge.steer(body);
     } catch (e) {
       setMessages([
         ...messages(),
-        { id: nextId(), role: "assistant", text: "", thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], status: "error", error: String(e) },
+        { id: nextId(), role: "assistant", text: "", thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "error", error: String(e) },
       ]);
     }
   };
@@ -463,6 +582,9 @@ function App() {
     } catch {
       // 清缓存失败不该挡住 UI 重置。
     }
+    // 这个会话生成过的界面也一并清掉。
+    A2ui.forget(sessionKey());
+    a2uiStore.removeSession(sessionKey());
     setMessages([]);
     Tasks.clear(sessionKey());
     Changes.clear(sessionKey());
@@ -492,6 +614,7 @@ function App() {
         thinkingSeconds: liveThinkingSeconds(),
         tools: liveTools(),
         approvals: liveApprovals(),
+        surfaces: liveSurfaces(),
         status: "streaming",
       },
     ];
@@ -587,6 +710,7 @@ function App() {
                             thinkingSeconds: null,
                             tools: [],
                             approvals: [],
+                            surfaces: [],
                             status: "error",
                             error: `续跑失败：${e}`,
                           },
@@ -634,8 +758,25 @@ function App() {
           </View>
         ) : null}
 
+        {m().surfaces.length > 0 ? (
+          <View style={{ gap: 10 }}>
+            <Each of={m().surfaces} key={(sid) => sid}>
+              {(sid) => (
+                // 一轮进行中界面不接受点击（点了会被丢弃），置灰让人看得出来。
+                <View style={{ pointerEvents: running() ? "none" : "auto", opacity: running() ? 0.6 : 1 }}>
+                  <A2uiSurface
+                    sessionId={sessionKey()}
+                    surfaceId={sid()}
+                    onAction={(a) => void act(a)}
+                  />
+                </View>
+              )}
+            </Each>
+          </View>
+        ) : null}
+
         {m().status === "error" ? (
-          <ErrorRow message={m().error ?? "出错了"} onRetry={() => void send("重试")} />
+          <ErrorRow message={m().error ?? "出错了"} onRetry={() => retry(m().id)} />
         ) : null}
 
         {m().status === "stopped" ? (

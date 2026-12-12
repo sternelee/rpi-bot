@@ -1053,6 +1053,126 @@ TSX 点发送 → Bridge.send → Rust harness → faux provider
 
 ---
 
+## 14. A2UI：对话里的原生交互界面
+
+> 落地日期：2026-12-12 · 协议版本：A2UI v1.0 · 规范：https://a2ui.org/concepts/messages/
+
+[A2UI](https://a2ui.org/)（Agent-to-User Interface）是开放协议：agent 发声明式的 JSON 消息（建界面、改组件、改数据），
+客户端用自己的原生组件渲染，客户端不执行任何 agent 给的代码。需要用户填写、选择、确认时，Bot 不再只能输出文字，
+而是在对话里给出一张原生界面；用户的操作再作为一条消息回到 Bot。
+
+它由三块现有的东西搭起来，没有引入新依赖：
+
+- **nsh 组件框架**（渲染端）：基础目录的 18 个组件都映射到 nsh 的 `View` / `Text` / `Input` / `Slider` / `TextView` / `Image`。
+- **rpi agent 后端**：模型通过普通的 `AgentTool` 生成界面；界面消息和文字、工具卡走同一条事件流（`bridge`）。
+- **rpi 的扩展点**：按扩展接入 harness 的同一组位置静态注册——工具进 `tools`，提示词片段进系统提示词，事件在事件泵里处理。
+
+### 14.1 分工
+
+| 位置 | 职责 |
+| --- | --- |
+| `ext/rpi-bot-native/src/a2ui.rs` | agent 侧：`a2ui` 工具、消息校验、surface 归属登记、流式渐进解析、提示词片段、能力声明 |
+| `ext/rpi-bot-native/src/bridge.rs` | 消息作为 `UiDelta { kind: "a2ui" }` 推过 nsh 边界；事件泵把流式的工具参数喂给 `a2ui::stream_delta` |
+| `ext/rpi-bot-native/src/runtime.rs` | 装配工具、拼接提示词、`a2ui_action`（用户动作 → Bot 的新一轮） |
+| `src/chat/a2ui-core.ts` | 渲染端内核（纯数据，不依赖 nsh）：消息处理、数据模型（JSON Pointer）、绑定求值、目录函数、拼 action 消息 |
+| `src/chat/a2ui.tsx` | 渲染：18 个基础组件 → nsh 组件 |
+| `App.tsx` | 消息里挂界面；用户动作显示成一条用户消息并触发新一轮 |
+
+数据流：
+
+```text
+模型调用 a2ui 工具（参数 = v1.0 消息数组）
+  ├─ 流式阶段：ToolCallDelta → bridge 事件泵 → a2ui::stream_delta
+  │     每完整一条消息就：校验 → 登记 → UiDelta(a2ui) ──┐
+  └─ 执行阶段：UiTool::execute 处理还没提前生效的消息 ───┤
+                                                        ▼
+      Bridge.nextEvents → App.apply → a2uiStore.apply → A2uiSurface（nsh 组件）
+
+用户点按钮 → buildAction（求值 context / userMessage）→ A2ui.action
+  → runtime::a2ui_action（按登记找出生成界面的 Bot）→ prompt_text(action 信封) → 新一轮
+```
+
+### 14.2 设计决定
+
+1. **推理格式：工具调用 + Direct JSON。** 官方默认的 Express 是一门需要编译器的 DSL，官方也没有 Rust SDK。
+   这里让模型直接在工具参数里写 v1.0 的线协议消息（`version` 可省略），agent 侧只校验不编译。
+   校验的错误信息是写给模型看的（比如「`path` 是 0.9 的写法，1.0 用 `@path`」），下一轮就能改对；
+   一批消息里部分出错时，没出错的照常生效，报告里只让模型重发出错的那几条。
+2. **静态扩展，不用 `rpi-extensions`。** `rpi-extensions` 用 `libloading` 动态加载 cdylib，iOS 不允许（`6.2）。
+   A2UI 的模块边界和扩展一致（工具 / 提示词 / 事件），以后要给 `rpi` 命令行复用，包成 cdylib 即可。
+3. **渐进渲染靠扫描括号深度。** 模型的工具参数是流式到达的，一张界面常常有好几 KB，等整段写完再显示，
+   用户要对着转圈看好几秒。`complete_elements` 只认顶层对象里键名为 `messages` 的数组，按括号深度切出
+   已经闭合的元素。单测对每一个字符边界截断点都验证了「结果只能是完整结果的前缀」。
+   两条硬约束：分隔符不算值的开始、每轮循环必须前进——否则畸形输入会让事件泵原地打转（开发时真踩到过）。
+4. **动作按登记找回 Bot。** surface 登记时记下（会话, surfaceId）→ 生成它的 Bot。用户点了按钮，整条 `action`
+   信封作为用户输入交给这个 Bot（协议推荐的用法），群聊里也能找对人。surfaceId 按会话隔离：官方例子都叫
+   `main`，不同对话的同名界面不能串。
+5. **渲染端只做数据逻辑和画。** 内核不依赖 nsh，可以脱开界面测。渲染层里所有求值表达式先读界面的 `tick`
+   信号，数据一变、绑定着的文字就重算，而 `Input` 本身不重建（否则每敲一个字都会丢焦点）。
+6. **引用成环在 agent 侧就被拒绝。** 登记表保存每个 surface 的完整组件表，并入新组件时先在副本上查环
+   （子组件边 + 列表模板边），有环就整条拒绝、不留半截，报错把环写出来（`root → a → root`）。
+   渲染端另有嵌套深度上限兜底。
+7. **`openUrl` 只在用户点击时执行。** 属性绑定、校验条件、`context` 求值用的上下文不带它，在那里调
+   `openUrl` 是空操作——目录规定它必须由用户触发，否则一段 `Text` 的绑定就能在渲染时打开浏览器。
+
+### 14.3 支持范围
+
+| 类别 | 支持情况 |
+| --- | --- |
+| 消息 | `createSurface`（可带 `components` / `dataModel` / `sendDataModel`）、`updateComponents`、`updateDataModel`、`deleteSurface` |
+| 组件 | 基础目录 18 个全部有落点。`Video` / `AudioPlayer` 是「打开链接」的卡片（没接原生播放器）；`DateTimeInput` 是按 ISO 8601 录入的文本框；`Modal` 在原地展开，不盖住对话 |
+| 动态值 | 字面量、`{"@path"}`、`{"@call", "args"}`；列表模板的相对路径和 `@index` |
+| 函数 | 基础目录 14 个（`formatDate` 用英文的月份 / 星期名，没有依赖 `Intl`） |
+| 动作 | `action.event` 回传给模型；`action.functionCall` 里只有 `openUrl` 在渲染端执行（必须由点击触发），其余明确提示「还没接入」 |
+
+**没做**：`callRendererFunction` 与 agent 函数（`callAgentFunction`）、Express 推理格式、主题。
+模型发这些时会得到明确的错误，而不是被静默忽略。
+
+### 14.4 用法
+
+- **模型**：系统提示词里的 `a2ui::PROMPT_GUIDE` 讲清了消息、组件、绑定、动作，并带一个能直接通过的例子。
+  需要用户填写 / 选择 / 确认，或内容适合用卡片 / 表单呈现时，模型会调用 `a2ui`；纯问答仍然用文字。
+- **程序**：`A2ui.emit(sessionId, messagesJson)` 不经过模型直接发一批消息，返回处理报告（测试和程序化界面都走这里）。
+- **能力声明**：`A2ui.capabilities()` 返回协议里的 `a2uiRendererCapabilities`（协议版本、目录、组件、函数）。
+
+### 14.5 验证
+
+2026-12-12 在本机实测：
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test`（crate 内单测） | 28 个全过：a2ui 14、router 8、env 6 |
+| `nsh check` | 通过 |
+| `nsh test --filter A2UI` | 11 个用例全过，其中 2 个是真实模型的端到端 |
+| 全量 `nsh test` | 65 项里 58 通过；7 个失败都是 A2UI 之前就有的，与基线逐个对应 |
+
+那 7 个既有失败：1 个是 bash 的沙箱在受限环境里不可用（`sandbox-exec` 存在但施加不了配置），
+6 个是真实模型用例在几百毫秒内返回且没有调用工具，原因没有查明。
+
+Rust 单测覆盖：四种消息的解析、0.9 / 0.8 旧写法的提示、组件校验（含引用成环、`context` 里的字面量对象）、surface 的生命周期与归属、
+`complete_elements` 在每一个字符边界截断点上都只交出完整的消息、流式阶段提前生效的消息在执行阶段不重复处理。
+
+TSX 用例覆盖：JSON Pointer、surface 的生命周期、绑定与 14 个目录函数、校验与 action 消息；
+界面上的生成、双向绑定（两个方向）、原地更新、选择器、校验不过时按钮禁用、Tab、Modal、点击回传、
+`openUrl` 只在点击时触发、数字输入框对非数字输入的处理、动作失败后的重试；
+以及两个真实模型的端到端：模型调用 `a2ui` 工具生成界面、点按钮后 Bot 接着处理。
+
+在受限的工具会话里（不能删除文件、不能再套一层 `sandbox-exec`），huacnlee 版 cargo 写不进共享缓存，
+改用上游 cargo 和一个独立的构建目录就能跑通：
+
+```sh
+PATH=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH CARGO_TARGET_DIR=$PWD/target-session nsh test
+```
+
+### 14.6 已知限制
+
+- 程序化发出的界面（`A2ui.emit`）：Bot 事先不知道界面上有什么，用户点了按钮，它只看到 action 消息。
+  需要 Bot 理解界面时，让模型自己生成，或者把必要的信息写进 `userMessage` / `context`。
+- `Icon` 只映射了形状对得上的 11 个目录图标名，其余不画。
+- 每个请求的系统提示词多了一段 A2UI 的说明（消息、组件、绑定、动作，加一个例子）。
+- `regex` 校验按目录的限制执行：超过 256 个字符、含反向引用 / 后行断言 / 命名分组 / `\p{…}`，或带嵌套量词
+  （如 `(a+)+`、`(\w+\s?)*`）的模式一律判无效、不执行。嵌套量词是保守的启发式，个别安全的写法也会被拒。
+
 ## 附录 A：Agent chat UI 与 DeepSeek 接入（实测）
 
 ### A.1 数据流

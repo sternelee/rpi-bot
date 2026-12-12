@@ -285,6 +285,9 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
         );
     }
 
+    // A2UI：告诉模型怎么生成界面、用户操作后会收到什么（crate::a2ui）。
+    out.push_str(&crate::a2ui::prompt_snippet());
+
     if plan_only {
         out.push_str(
             "\n\n## 当前是「只规划」模式\n\
@@ -330,6 +333,13 @@ async fn build_tools(
         session_id.to_string(),
         bot_id.to_string(),
         member_bot_ids.to_vec(),
+    ))));
+
+    // A2UI：模型生成对话里的交互界面（crate::a2ui）。
+    tools.push(HarnessTool::new(Arc::new(crate::a2ui::UiTool::new(
+        session_id.to_string(),
+        bot_id.to_string(),
+        bot_name.to_string(),
     ))));
 
     // MCP 工具：连不上就跳过，不影响内置工具。
@@ -975,6 +985,67 @@ pub async fn approve_and_resume(id: String) -> Result<(), String> {
         .map_err(|e| format!("续跑失败：{e}"));
     bridge::ensure_turn_done(&session);
     result.map(|_| ())
+}
+
+/// 用户在 A2UI 界面上触发了动作：让生成这个界面的 Bot 接着处理。
+///
+/// 按协议的做法，整条 action 消息（信封）原样作为这一轮的用户输入交给模型，
+/// 系统提示词里说明了它的格式。界面登记时记下了归属，所以群聊里也能找对 Bot。
+/// 返回 run id。
+pub async fn a2ui_action(session_id: String, action_json: String) -> Result<String, String> {
+    let envelope: serde_json::Value = serde_json::from_str(&action_json)
+        .map_err(|e| format!("action 不是合法 JSON：{e}"))?;
+    let action = envelope
+        .get("action")
+        .and_then(|a| a.as_object())
+        .ok_or("消息里没有 action")?;
+    let surface_id = action
+        .get("surfaceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if action
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map_or(true, str::is_empty)
+    {
+        return Err("action 缺少 name".into());
+    }
+
+    let meta = crate::a2ui::lookup(&session_id, surface_id).ok_or_else(|| {
+        format!("界面「{surface_id}」所属的对话已经结束，处理不了这个操作")
+    })?;
+    let bot = bots::find(&meta.bot_id)
+        .ok_or_else(|| format!("生成这个界面的 Bot（{}）已经不存在", meta.bot_id))?;
+    let harness = harness_for_bot(&bot.id)?;
+
+    // 事件挂回界面所在的会话：群里是群 id，私聊是 bot id。
+    let session = if meta.session_id.is_empty() {
+        bot.id.clone()
+    } else {
+        meta.session_id.clone()
+    };
+    let prompt = format!("用户操作了界面上的组件，下面是一条 A2UI action 消息：\n{action_json}");
+    remember_prompt(&bot.id, &prompt);
+
+    bridge::push(bridge::UiDelta::speaker(
+        &session,
+        &bot.id,
+        &bot.name,
+        bot.color,
+    ));
+    let rx = inner().emitter.subscribe();
+    let sid = session.clone();
+    inner().runtime.handle().spawn(async move {
+        bridge::spawn_pump(rx, sid);
+    });
+
+    let result = harness
+        .prompt_text(&prompt, Vec::new())
+        .await
+        .map_err(|e| format!("处理界面操作失败：{e}"));
+    // run 结束：和 send_prompt 一样，万一 AgentEnd 被扣住也要让 UI 收尾。
+    bridge::ensure_turn_done(&session);
+    result.map(|r| r.run_id)
 }
 
 /// 运行中插话。

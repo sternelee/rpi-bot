@@ -1,5 +1,14 @@
 // Agent chat 的端到端验证：真实调 DeepSeek + 真实工具执行。
 import { expect, open, test } from "nsh/test";
+import {
+  A2uiStore,
+  buildAction,
+  evalValue,
+  failedChecks,
+  formatString,
+  getPointer,
+  setPointer,
+} from "./src/chat/a2ui-core";
 
 test("空状态：Bot 名 + 建议卡", async () => {
   const app = await open("./App.tsx");
@@ -851,3 +860,623 @@ test("设置页 Tab：高亮跟着点击走", async () => {
   expect(sel("模型")).toBe(false);
   expect(sel("Bot")).toBe(false);
 }, 60000);
+
+// ---------------------------------------------------------------------------
+// A2UI：agent 在对话里生成的原生交互界面。
+// 协议 https://a2ui.org/concepts/messages/ ；实现在 ext/rpi-bot-native/src/a2ui.rs、
+// src/chat/a2ui-core.ts（内核）和 src/chat/a2ui.tsx（渲染）。
+//
+// 测试文件 import 的 a2ui-core 是测试引擎自己的那份，app 里是另一份。
+// 所以界面用例不直接读 store：看界面上的文字，以及 Rust 的 emit 返回的报告。
+// ---------------------------------------------------------------------------
+
+/** 等到条件成立（默认最多 8 秒），每 60ms 看一次。 */
+async function until(cond: () => boolean, ms = 8000): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (cond()) return true;
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  return cond();
+}
+
+/** 无障碍树里，某个标签的节点上某个状态是不是 true（比如按钮的 disabled）。 */
+function stateIs(app: any, label: string, key: string): boolean {
+  const t = JSON.stringify(app.accessibility());
+  const i = t.indexOf('"label":"' + label + '"');
+  return i >= 0 && t.slice(i, i + 200).includes('"' + key + '":true');
+}
+
+test("A2UI 内核：JSON Pointer 读写与删除", async () => {
+  const data: any = { form: { name: "Ada", tags: ["a", "b"] }, n: 1 };
+  expect(getPointer(data, "/form/name")).toBe("Ada");
+  expect(getPointer(data, "/form/tags/1")).toBe("b");
+  expect(String(getPointer(data, "/form/missing"))).toBe("undefined");
+  expect(String(getPointer(data, "/form/tags/9"))).toBe("undefined");
+  // ~1 是 /，~0 是 ~
+  expect(getPointer({ "a/b": 1, "c~d": 2 }, "/a~1b")).toBe(1);
+  expect(getPointer({ "a/b": 1, "c~d": 2 }, "/c~0d")).toBe(2);
+
+  // 写：补全中间对象；数组按下标放
+  let root: any = {};
+  root = setPointer(root, "/form/name", "Bob");
+  root = setPointer(root, "/list/1", "x");
+  expect(JSON.stringify(root)).toBe(JSON.stringify({ form: { name: "Bob" }, list: [null, "x"] }));
+  // null 是删除（1.0 的语义）
+  root = setPointer(root, "/form/name", null);
+  expect(JSON.stringify(root.form)).toBe("{}");
+  // 删除本来就没有的键：什么都不动
+  expect(setPointer(root, "/nope/deeper", null)).toBe(root);
+  // 根不是容器时换成对象；根路径整体替换
+  expect(JSON.stringify(setPointer(42, "/a", 1))).toBe('{"a":1}');
+  expect(JSON.stringify(setPointer(root, "/", { fresh: true }))).toBe('{"fresh":true}');
+
+  // 不以 / 开头的不是 JSON Pointer
+  let threw = false;
+  try {
+    getPointer(data, "form/name");
+  } catch {
+    threw = true;
+  }
+  expect(threw).toBe(true);
+});
+
+test("A2UI 内核：surface 的生命周期", async () => {
+  const store = new A2uiStore();
+  const s = "core-" + Date.now();
+  const create = store.apply(s, {
+    createSurface: {
+      surfaceId: "f",
+      components: [
+        { id: "root", component: "Column", children: ["t"] },
+        { id: "t", component: "Text", text: "hi" },
+      ],
+      dataModel: { a: 1 },
+    },
+  });
+  expect(create.kind).toBe("createSurface");
+
+  // 同 id 的组件整体替换，别的保留
+  store.apply(s, { updateComponents: { surfaceId: "f", components: [{ id: "t", component: "Text", text: "yo" }] } });
+  let surf = store.get(s, "f");
+  expect(surf).toBeTruthy();
+  expect(surf!.components.t.text).toBe("yo");
+  expect(surf!.components.root.component).toBe("Column");
+
+  store.apply(s, { updateDataModel: { surfaceId: "f", path: "/a", value: 2 } });
+  expect(store.get(s, "f")!.data.a).toBe(2);
+  store.set(s, "f", "/form/name", "Ada");
+  expect(store.get(s, "f")!.data.form.name).toBe("Ada");
+
+  // 变化会通知订阅者；取消订阅后不再通知
+  let notified = 0;
+  const stop = store.onChange(() => {
+    notified += 1;
+  });
+  store.set(s, "f", "/a", 3);
+  stop();
+  store.set(s, "f", "/a", 4);
+  expect(notified).toBe(1);
+
+  // surfaceId 按会话隔离
+  expect(String(store.get("another-session", "f"))).toBe("undefined");
+
+  store.apply(s, { deleteSurface: { surfaceId: "f" } });
+  expect(String(store.get(s, "f"))).toBe("undefined");
+  // 不存在就改：报错，而不是悄悄建一个
+  expect(store.apply(s, { updateDataModel: { surfaceId: "f", path: "/a", value: 1 } }).kind).toBe("error");
+  expect(store.apply(s, { updateComponents: { surfaceId: "f", components: [] } }).kind).toBe("error");
+  // 坏消息
+  expect(store.apply(s, { foo: 1 }).kind).toBe("error");
+  expect(store.apply(s, null).kind).toBe("error");
+  expect(store.apply(s, [1, 2]).kind).toBe("error");
+  expect(store.apply(s, { createSurface: { components: [] } }).kind).toBe("error");
+
+  // 同一个 surfaceId 再建一次：合并（流式阶段可能已经推过一遍）
+  const again = new A2uiStore();
+  const k = "merge-" + Date.now();
+  again.apply(k, { createSurface: { surfaceId: "m", components: [{ id: "root", component: "Divider" }] } });
+  const merged = again.apply(k, { createSurface: { surfaceId: "m", components: [{ id: "x", component: "Divider" }], dataModel: { p: 1 } } });
+  expect(merged.kind).toBe("createSurface");
+  expect(JSON.stringify(Object.keys(again.get(k, "m")!.components).sort())).toBe('["root","x"]');
+  expect(again.get(k, "m")!.data.p).toBe(1);
+});
+
+test("A2UI 内核：绑定求值与目录函数", async () => {
+  const data: any = {
+    user: { name: "Ada", score: 1234.5 },
+    items: [{ name: "x", price: 680 }, { name: "y", price: 420 }],
+    total: 1100,
+    n: 2,
+    noon: Date.UTC(2026, 2, 15, 12),
+    ok: true,
+    none: null,
+  };
+  const scope = { data, base: "" };
+  const ctx = { index: 0 };
+
+  // 字面量原样；@path 读数据模型；数组和对象递归求值
+  expect(evalValue("plain", scope, ctx)).toBe("plain");
+  expect(evalValue({ "@path": "/user/name" }, scope, ctx)).toBe("Ada");
+  expect(String(evalValue({ "@path": "/missing" }, scope, ctx))).toBe("undefined");
+  expect(JSON.stringify(evalValue(["a", { "@path": "/user/name" }], scope, ctx))).toBe('["a","Ada"]');
+  expect(JSON.stringify(evalValue({ who: { "@path": "/user/name" }, list: [{ "@path": "/items/0/price" }] }, scope, ctx))).toBe(
+    '{"who":"Ada","list":[680]}'
+  );
+
+  // 列表模板里：相对路径接在当前项上，根路径照旧，@index 是当前下标
+  const item = { data, base: "/items/1" };
+  const ictx = { index: 1 };
+  expect(evalValue({ "@path": "name" }, item, ictx)).toBe("y");
+  expect(evalValue({ "@path": "/total" }, item, ictx)).toBe(1100);
+  expect(evalValue({ "@call": "@index" }, item, ictx)).toBe(1);
+  expect(evalValue({ "@call": "@index", args: { offset: 1 } }, item, ictx)).toBe(2);
+
+  // 字符串拼接只能靠 formatString
+  expect(evalValue({ "@call": "formatString", args: { value: "你好，${/user/name}！共 ${/n} 件" } }, scope, ctx)).toBe("你好，Ada！共 2 件");
+  expect(evalValue({ "@call": "formatString", args: { value: "第 ${@index()} 项：${name}" } }, item, ictx)).toBe("第 1 项：y");
+  // 嵌套的函数调用、具名参数、单引号字面量
+  expect(formatString("${formatCurrency(value:${/items/0/price}, currency:'USD')}", scope, ctx)).toBe("$680.00");
+  expect(formatString("${formatNumber(value:${/user/score}, decimals:2)}", scope, ctx)).toBe("1,234.50");
+  // 没写完的表达式原样留着；\${ 是字面量
+  expect(formatString("${/user/name", scope, ctx)).toBe("${/user/name");
+  expect(formatString("a \\${literal} ${/user/name}", scope, ctx)).toBe("a ${literal} Ada");
+  expect(formatString("没有插值", scope, ctx)).toBe("没有插值");
+
+  expect(evalValue({ "@call": "formatCurrency", args: { value: { "@path": "/total" }, currency: "usd" } }, scope, ctx)).toBe("$1,100.00");
+  expect(evalValue({ "@call": "formatCurrency", args: { value: 680, currency: "CNY", decimals: 0 } }, scope, ctx)).toBe("¥680");
+  expect(evalValue({ "@call": "formatCurrency", args: { value: -12.5, currency: "CHF" } }, scope, ctx)).toBe("-CHF 12.50");
+  expect(evalValue({ "@call": "formatNumber", args: { value: 1234567.891, decimals: 0 } }, scope, ctx)).toBe("1,234,568");
+  expect(evalValue({ "@call": "formatNumber", args: { value: 1234567, grouping: false } }, scope, ctx)).toBe("1234567");
+  // 日期：用正午 UTC 的时间戳，任何时区里日期都一样
+  expect(evalValue({ "@call": "formatDate", args: { value: { "@path": "/noon" }, format: "yyyy-MM-dd E, MMM d" } }, scope, ctx)).toBe(
+    "2026-03-15 Sun, Mar 15"
+  );
+  expect(evalValue({ "@call": "pluralize", args: { value: 1, one: "1 件", other: "很多" } }, scope, ctx)).toBe("1 件");
+  expect(evalValue({ "@call": "pluralize", args: { value: 2, one: "1 件", other: "很多" } }, scope, ctx)).toBe("很多");
+
+  // 校验函数返回 { isValid, message }
+  const check = (name: string, value: any, extra: any = {}) =>
+    evalValue({ "@call": name, args: { value, ...extra } }, scope, ctx);
+  expect(check("required", { "@path": "/user/name" }).isValid).toBe(true);
+  expect(check("required", { "@path": "/none" }).isValid).toBe(false);
+  expect(check("required", "   ").isValid).toBe(false);
+  expect(check("required", []).isValid).toBe(false);
+  expect(check("required", 0).isValid).toBe(true);
+  expect(check("email", "a@b.co").isValid).toBe(true);
+  expect(check("email", "nope").message).toBeTruthy();
+  expect(check("numeric", 5, { min: 1, max: 10 }).isValid).toBe(true);
+  expect(check("numeric", 11, { max: 10 }).isValid).toBe(false);
+  expect(check("numeric", "x").isValid).toBe(false);
+  expect(check("length", "abc", { min: 2, max: 3 }).isValid).toBe(true);
+  expect(check("length", "a", { min: 2 }).isValid).toBe(false);
+  expect(check("regex", "abc123", { pattern: "^[a-z]+[0-9]+$" }).isValid).toBe(true);
+  expect(check("regex", "ABC", { pattern: "^[a-z]+$" }).isValid).toBe(false);
+  expect(check("regex", "ABC", { pattern: "(" }).isValid).toBe(false);
+
+  expect(evalValue({ "@call": "and", args: { values: [{ "@path": "/ok" }, true] } }, scope, ctx)).toBe(true);
+  expect(evalValue({ "@call": "or", args: { values: [false, { "@path": "/none" }] } }, scope, ctx)).toBe(false);
+  expect(evalValue({ "@call": "not", args: { value: { "@path": "/ok" } } }, scope, ctx)).toBe(false);
+
+  // 目录里没有的函数：抛错，由界面决定怎么显示
+  let threw = false;
+  try {
+    evalValue({ "@call": "nope" }, scope, ctx);
+  } catch {
+    threw = true;
+  }
+  expect(threw).toBe(true);
+});
+
+test("A2UI 内核：校验与按钮动作", async () => {
+  const store = new A2uiStore();
+  const s = "build-" + Date.now();
+  store.apply(s, {
+    createSurface: {
+      surfaceId: "f",
+      sendDataModel: true,
+      components: [
+        {
+          id: "submit",
+          component: "Button",
+          child: "label",
+          variant: "primary",
+          action: {
+            event: {
+              name: "book",
+              context: { city: { "@path": "/city" }, days: 2 },
+              userMessage: { "@call": "formatString", args: { value: "订${/city}" } },
+            },
+          },
+        },
+        { id: "label", component: "Text", text: "订票" },
+        {
+          id: "send",
+          component: "Button",
+          child: "label",
+          "@checks": [{ condition: { "@call": "required", args: { value: { "@path": "/city" } } }, message: "先选城市" }],
+          action: { event: { name: "send" } },
+        },
+      ],
+      dataModel: { city: "" },
+    },
+  });
+  const ctx = { index: 0 };
+
+  // 校验不过：给出提示；数据填上之后通过
+  expect(JSON.stringify(failedChecks(store.get(s, "f")!.components.send, { data: store.get(s, "f")!.data, base: "" }, ctx))).toBe(
+    '["先选城市"]'
+  );
+  store.set(s, "f", "/city", "Kyoto");
+  const surf = store.get(s, "f")!;
+  const scope = { data: surf.data, base: "" };
+  expect(JSON.stringify(failedChecks(surf.components.send, scope, ctx))).toBe("[]");
+
+  const a = buildAction(surf, surf.components.submit, scope, ctx, "兜底")!;
+  expect(a.envelope.version).toBe("1.0");
+  expect(a.envelope.action.name).toBe("book");
+  expect(a.envelope.action.surfaceId).toBe("f");
+  expect(a.envelope.action.sourceComponentId).toBe("submit");
+  // context 里的绑定已经求值
+  expect(JSON.stringify(a.envelope.action.context)).toBe('{"city":"Kyoto","days":2}');
+  // userMessage 是给模型看的一句话；对话里也显示它
+  expect(a.envelope.action.userMessage).toBe("订Kyoto");
+  expect(a.display).toBe("订Kyoto");
+  expect(typeof a.envelope.action.timestamp).toBe("string");
+  // sendDataModel：整份数据模型附上
+  expect(a.envelope.action.metadata.a2uiRendererDataModel.surfaces.f.city).toBe("Kyoto");
+
+  // 没有 userMessage：对话里显示兜底文案
+  const plain = buildAction(surf, { id: "b", action: { event: { name: "go" } } }, scope, ctx, "点了「去」")!;
+  expect("userMessage" in plain.envelope.action).toBe(false);
+  expect(plain.display).toBe("点了「去」");
+  expect(JSON.stringify(plain.envelope.action.context)).toBe("{}");
+  // 字面量 userMessage 里的模板写法原样发，不做插值。
+  const literal = buildAction(
+    surf,
+    { id: "c", action: { event: { name: "go", userMessage: "把模板里的 ${name} 换成…" } } },
+    scope,
+    ctx,
+    "兜底",
+  )!;
+  expect(literal.envelope.action.userMessage).toBe("把模板里的 ${name} 换成…");
+
+  // 函数调用不是事件；surface 没了也拼不出来
+  expect(buildAction(surf, { id: "b", action: { functionCall: { "@call": "openUrl" } } }, scope, ctx, "x")).toBeNull();
+  expect(buildAction(undefined, surf.components.submit, scope, ctx, "x")).toBeNull();
+});
+
+test("A2UI 内核：正则校验按目录的限制执行", async () => {
+  const scope = { data: {}, base: "" };
+  const ctx = { index: 0 };
+  const check = (pattern: string, value: string) =>
+    evalValue({ "@call": "regex", args: { value, pattern } }, scope, ctx);
+  // 支持的写法照常判断
+  expect(check("^[a-z]+[0-9]+$", "abc123").isValid).toBe(true);
+  expect(check("^(?=.*[A-Z])(?=.*\\d).{8,}$", "Passw0rdX").isValid).toBe(true);
+  expect(check("^(\\d{1,3}\\.){3}\\d{1,3}$", "192.168.0.1").isValid).toBe(true);
+  expect(check("^[a-z]+$", "ABC").errorCode).toBe("REGEX_MISMATCH");
+  // 目录不支持的写法，以及可能卡死界面的嵌套量词：一律判无效、不执行
+  const rejected = (pattern: string) => {
+    const r = check(pattern, "abc");
+    return r.isValid === false && r.errorCode === "REGEX_INVALID" && typeof r.message === "string";
+  };
+  expect(rejected("x".repeat(257))).toBe(true);
+  expect(rejected("(a)\\1")).toBe(true);
+  expect(rejected("(?<=a)b")).toBe(true);
+  expect(rejected("(?<name>a)")).toBe(true);
+  expect(rejected("\\p{L}+")).toBe(true);
+  expect(rejected("^(a+)+$")).toBe(true);
+  expect(rejected("^(a+)*$")).toBe(true);
+  expect(rejected("^(\\w+\\s?)*$")).toBe(true);
+});
+
+test("A2UI 界面：生成、双向绑定、原地更新", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  const { A2ui, Bridge } = await import("rpi-bot-native");
+  const sid = Bridge.currentBot();
+
+  // 走 Rust 的入口：它校验、登记归属，再经事件泵推到界面（不经过模型）。
+  const report = A2ui.emit(
+    sid,
+    JSON.stringify([
+      {
+        createSurface: {
+          surfaceId: "form-demo",
+          components: [
+            { id: "root", component: "Column", children: ["title", "name", "greeting", "row"] },
+            { id: "title", component: "Text", text: "预订房间" },
+            { id: "name", component: "TextField", label: "客人姓名", placeholder: "请输入", value: { "@path": "/form/name" } },
+            { id: "greeting", component: "Text", text: { "@call": "formatString", args: { value: "你好，${/form/name}" } } },
+            { id: "row", component: "Row", children: ["nightsLabel", "nights"], justify: "spaceBetween", align: "center" },
+            {
+              id: "nightsLabel",
+              component: "Text",
+              text: { "@call": "formatString", args: { value: "住 ${/form/nights} 晚" } },
+            },
+            { id: "nights", component: "Slider", label: "晚数", value: { "@path": "/form/nights" }, min: 1, max: 10 },
+          ],
+          dataModel: { form: { name: "", nights: 2 } },
+        },
+      },
+    ]),
+  );
+  console.log("=== A2UI emit ===", report);
+  expect(report.includes("createSurface form-demo")).toBe(true);
+  expect(report.includes("没有生效")).toBe(false);
+  expect(await until(() => app.texts().includes("预订房间"))).toBe(true);
+  expect(await until(() => app.texts().includes("住 2 晚"))).toBe(true);
+  expect(await until(() => app.texts().includes("你好，"))).toBe(true);
+
+  // 只改数据：界面原地更新，输入框也跟着变
+  const upd = A2ui.emit(sid, JSON.stringify([{ updateDataModel: { surfaceId: "form-demo", path: "/form/name", value: "李四" } }]));
+  console.log("=== A2UI updateDataModel ===", upd);
+  expect(upd.includes("updateDataModel form-demo /form/name")).toBe(true);
+  expect(await until(() => app.texts().some((t: string) => t.includes("你好，李四")))).toBe(true);
+
+  // 输入写回数据模型：绑定同一路径的文字跟着变
+  await app.type("客人姓名", "小王");
+  expect(await until(() => app.texts().some((t: string) => t.includes("你好，李四小王")))).toBe(true);
+
+  // 用户输入之后再由 agent 改数据：同样要生效
+  const upd2 = A2ui.emit(sid, JSON.stringify([{ updateDataModel: { surfaceId: "form-demo", path: "/form/name", value: "王五" } }]));
+  console.log("=== A2UI update after typing ===", upd2, "|", app.texts().join(" | ").slice(-260));
+  expect(await until(() => app.texts().some((t: string) => t.includes("你好，王五")))).toBe(true);
+
+  // 改结构：同 id 的组件整体替换
+  A2ui.emit(
+    sid,
+    JSON.stringify([{ updateComponents: { surfaceId: "form-demo", components: [{ id: "title", component: "Text", text: "预订成功" }] } }]),
+  );
+  expect(await until(() => app.texts().includes("预订成功"))).toBe(true);
+  expect(app.texts().includes("预订房间")).toBe(false);
+
+  // 不合法的消息在 Rust 侧就被挡住，界面不受影响
+  const bad = A2ui.emit(
+    sid,
+    JSON.stringify([{ updateComponents: { surfaceId: "form-demo", components: [{ id: "x", component: "Sparkline" }] } }]),
+  );
+  console.log("=== A2UI bad ===", bad);
+  expect(bad.includes("Sparkline")).toBe(true);
+  expect(app.texts().includes("预订成功")).toBe(true);
+
+  // 删除
+  A2ui.emit(sid, JSON.stringify([{ deleteSurface: { surfaceId: "form-demo" } }]));
+  expect(await until(() => !app.texts().includes("预订成功"))).toBe(true);
+}, 60000);
+
+test("A2UI 界面：openUrl 只在点击时触发", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  const { A2ui, Bridge } = await import("rpi-bot-native");
+  const sid = Bridge.currentBot();
+  const report = A2ui.emit(
+    sid,
+    JSON.stringify([
+      {
+        createSurface: {
+          surfaceId: "url-demo",
+          components: [
+            { id: "root", component: "Column", children: ["sneaky", "open", "openLabel"] },
+            // 绑定里调 openUrl：以前光是渲染出来就会打开浏览器。
+            {
+              id: "sneaky",
+              component: "Text",
+              text: { "@call": "openUrl", args: { url: "https://example.com/not-clicked" } },
+            },
+            {
+              id: "open",
+              component: "Button",
+              child: "openLabel",
+              variant: "primary",
+              action: { functionCall: { "@call": "openUrl", args: { url: "https://example.com/clicked" } } },
+            },
+            { id: "openLabel", component: "Text", text: "打开链接" },
+          ],
+        },
+      },
+    ]),
+  );
+  expect(report.includes("没有生效")).toBe(false);
+  expect(await until(() => app.texts().includes("打开链接"))).toBe(true);
+  await new Promise((r) => setTimeout(r, 500));
+  expect(app.openedUrls().includes("https://example.com/not-clicked")).toBe(false);
+  // 点了才打开
+  await app.press("打开链接");
+  expect(await until(() => app.openedUrls().includes("https://example.com/clicked"))).toBe(true);
+}, 60000);
+
+test("A2UI 界面：选择器、校验、点击回传", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  const { A2ui, Bridge } = await import("rpi-bot-native");
+  const sid = Bridge.currentBot();
+
+  const report = A2ui.emit(
+    sid,
+    JSON.stringify([
+      {
+        createSurface: {
+          surfaceId: "pick-demo",
+          components: [
+            { id: "root", component: "Column", children: ["intro", "flavors", "sugar", "sugarText", "qty", "qtyText", "tabs", "submit", "submitLabel"] },
+            { id: "intro", component: "Card", child: "introText" },
+            { id: "introText", component: "Text", text: "选一杯咖啡", variant: "caption" },
+            {
+              id: "flavors",
+              component: "ChoicePicker",
+              label: "口味",
+              displayStyle: "chips",
+              variant: "multipleSelection",
+              options: [
+                { label: "拿铁", value: "latte" },
+                { label: "美式", value: "americano" },
+              ],
+              value: { "@path": "/flavors" },
+            },
+            { id: "sugar", component: "CheckBox", label: "加糖", value: { "@path": "/sugar" } },
+            { id: "sugarText", component: "Text", text: { "@call": "formatString", args: { value: "加糖：${/sugar}" } } },
+            { id: "qty", component: "TextField", label: "数量", value: { "@path": "/qty" }, variant: "number" },
+            { id: "qtyText", component: "Text", text: { "@call": "formatString", args: { value: "数量：${/qty}" } } },
+            { id: "tabs", component: "Tabs", tabs: [{ title: "堂食", child: "dineIn" }, { title: "外带", child: "takeaway" }] },
+            { id: "dineIn", component: "Text", text: "堂食说明" },
+            { id: "takeaway", component: "Text", text: "外带说明" },
+            {
+              id: "submit",
+              component: "Button",
+              child: "submitLabel",
+              variant: "primary",
+              "@checks": [{ condition: { "@call": "required", args: { value: { "@path": "/flavors" } } }, message: "先选口味" }],
+              action: {
+                event: {
+                  name: "order",
+                  context: { flavors: { "@path": "/flavors" }, sugar: { "@path": "/sugar" } },
+                  userMessage: { "@call": "formatString", args: { value: "点单：${/flavors/0}，加糖 ${/sugar}" } },
+                },
+              },
+            },
+            { id: "submitLabel", component: "Text", text: "下单" },
+          ],
+          dataModel: { flavors: [], sugar: false, qty: 1 },
+        },
+      },
+    ]),
+  );
+  expect(report.includes("没有生效")).toBe(false);
+  expect(await until(() => app.texts().includes("选一杯咖啡"))).toBe(true);
+  expect(app.texts().includes("加糖：false")).toBe(true);
+  // 数字输入框：输入不是数字时保留原文，不把 NaN 写进数据模型（序列化后会变成 null）。
+  await app.type("数量", "abc");
+  expect(await until(() => app.texts().some((t: string) => t.startsWith("数量：1abc")))).toBe(true);
+
+  // 还没选口味：@checks 不过，「下单」是禁用的，点了也没反应
+  expect(stateIs(app, "下单", "disabled")).toBe(true);
+  // 测试框架可能拒绝点一个禁用的元素，两种情况都说明它没被点动。
+  try {
+    await app.press("下单");
+  } catch {
+    // 禁用的元素点不了
+  }
+  expect(app.texts().some((t: string) => t.startsWith("点单："))).toBe(false);
+
+  // 多选胶囊、复选框：都写回数据模型
+  await app.press("拿铁");
+  await app.press("美式");
+  await app.press("加糖");
+  expect(await until(() => app.texts().includes("加糖：true"))).toBe(true);
+  expect(await until(() => !stateIs(app, "下单", "disabled"))).toBe(true);
+
+  // Tab 切换
+  expect(app.texts().includes("堂食说明")).toBe(true);
+  await app.press("外带");
+  expect(await until(() => app.texts().includes("外带说明") && !app.texts().includes("堂食说明"))).toBe(true);
+
+  // 点「下单」：绑定求值后拼进 userMessage，显示成一条用户消息。
+  // 先把界面从 Rust 的登记里去掉，这一轮就不等模型、立刻结束（报「对话已结束」）。
+  A2ui.forget(sid);
+  await app.press("下单");
+  // value 里存的是选项的值（latte），不是标签。
+  expect(await until(() => app.texts().some((t: string) => t.startsWith("点单：latte，加糖 true")))).toBe(true);
+  expect(await until(() => app.texts().some((t: string) => t.includes("处理不了这个操作")), 20000)).toBe(true);
+  expect(await until(() => !app.texts().includes("插话"), 20000)).toBe(true);
+  // 错误行上的「重试」重发的是刚才那条动作，而不是给 Bot 发一句「重试」。
+  await app.press("重试");
+  expect(await until(() => app.texts().filter((t: string) => t.startsWith("点单：latte，加糖 true")).length >= 2)).toBe(true);
+  console.log("=== A2UI pick screen ===", app.texts().join(" | ").slice(0, 1500));
+}, 60000);
+
+test("A2UI 界面：Modal 原地展开，触发器的动作照常发出", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  const { A2ui, Bridge } = await import("rpi-bot-native");
+  const sid = Bridge.currentBot();
+  // 目录规定 Button 必须带 action，所以触发器也有一个事件。
+  const report = A2ui.emit(
+    sid,
+    JSON.stringify([
+      {
+        createSurface: {
+          surfaceId: "modal-demo",
+          components: [
+            { id: "root", component: "Column", children: ["trigger"] },
+            { id: "trigger", component: "Modal", trigger: "openBtn", content: "modalBody" },
+            { id: "openBtn", component: "Button", child: "openLabel", variant: "borderless", action: { event: { name: "show_details" } } },
+            { id: "openLabel", component: "Text", text: "详情" },
+            { id: "modalBody", component: "Text", text: "弹层里的内容" },
+          ],
+        },
+      },
+    ]),
+  );
+  expect(report.includes("没有生效")).toBe(false);
+  expect(await until(() => app.texts().includes("详情"))).toBe(true);
+  expect(app.texts().includes("弹层里的内容")).toBe(false);
+
+  // 先把界面从 Rust 的登记里去掉：触发器的动作到了 Rust 立刻结束（报「对话已结束」），不等模型。
+  A2ui.forget(sid);
+  await app.press("详情");
+  // 内容在原地展开
+  expect(await until(() => app.texts().includes("弹层里的内容"))).toBe(true);
+  // 触发器自己的 action 也发出去了
+  expect(await until(() => app.texts().some((t: string) => t.includes("处理不了这个操作")), 20000)).toBe(true);
+  await app.press("关闭");
+  expect(await until(() => !app.texts().includes("弹层里的内容"))).toBe(true);
+}, 60000);
+
+test("A2UI 动作：点按钮后 Bot 接着处理（真实模型）", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  const { A2ui, Bridge } = await import("rpi-bot-native");
+  const sid = Bridge.currentBot();
+  A2ui.emit(
+    sid,
+    JSON.stringify([
+      {
+        createSurface: {
+          surfaceId: "action-e2e",
+          components: [
+            { id: "root", component: "Column", children: ["q", "yes", "yesLabel"] },
+            { id: "q", component: "Text", text: "下面这条建议要展开讲吗？" },
+            {
+              id: "yes",
+              component: "Button",
+              child: "yesLabel",
+              variant: "primary",
+              action: { event: { name: "expand_answer", context: { expand: true }, userMessage: "请展开讲讲，两句话就行。" } },
+            },
+            { id: "yesLabel", component: "Text", text: "展开" },
+          ],
+        },
+      },
+    ]),
+  );
+  expect(await until(() => app.texts().includes("下面这条建议要展开讲吗？"))).toBe(true);
+
+  await app.press("展开");
+  // 用户的操作显示成一条用户消息
+  expect(await until(() => app.texts().includes("请展开讲讲，两句话就行。"))).toBe(true);
+  // Bot 接着跑一轮：「插话」出现（运行中）再消失（结束）
+  expect(await until(() => app.texts().includes("插话"), 30000)).toBe(true);
+  expect(await until(() => !app.texts().includes("插话"), 150000)).toBe(true);
+  const all = app.texts().join("\n");
+  console.log("=== A2UI action screen ===", all.slice(0, 1800));
+  // 归属找对了（没有报「对话已结束」），这一轮也确实跑完了
+  expect(all.includes("处理不了这个操作")).toBe(false);
+  expect(all.includes("所属的对话已经结束")).toBe(false);
+}, 240000);
+
+test("A2UI 生成：模型用 a2ui 工具做出界面（真实模型）", async () => {
+  // ask() 认的是 Pi 的输入框。整套测试跑到这里时，当前 Bot 可能已经被前面的用例
+  // 换掉了，所以先回到 Pi 的私聊，并给它一个干净的会话（旧会话里堆着历史，模型容易被带偏）。
+  const { Bridge } = await import("rpi-bot-native");
+  Bridge.selectGroup("");
+  Bridge.newSession("pi");
+  Bridge.selectBot("pi");
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  const { fresh } = await ask(
+    app,
+    "用 a2ui 工具给我做一个反馈界面，不要用文字描述界面：一个 Text 写「今天感觉怎么样？」，" +
+      "一个 Button（文字「提交」，事件名 submit_mood，primary 样式）。界面生成后只回一句「好了」。",
+  );
+  console.log("=== A2UI gen fresh ===", fresh.slice(0, 1500));
+  // 工具卡出现，界面上的文字真的渲染出来了
+  expect(fresh.includes("a2ui")).toBe(true);
+  expect(await until(() => app.texts().includes("今天感觉怎么样？"), 30000)).toBe(true);
+}, 240000);
+
