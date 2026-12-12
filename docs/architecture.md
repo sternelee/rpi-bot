@@ -969,22 +969,45 @@ TSX 点发送 → Bridge.send → Rust harness → faux provider
 
 **Phase 1 全部完成**，含真机安装。
 
-### Phase 2：平台工具（3 周）
+### Phase 2：平台工具 —— 桌面端完成，iOS 剩余
 
-- `env.rs`：macOS `sandbox-exec` / Linux `bwrap` 沙箱 `ExecutionEnv`。
-- `tools/`：文件读写 + 快照撤回。
-- iOS：`objc2-event-kit` 提醒/日历读写。
-- `before_tool_call` 接入 + 审批 UI。
+落地状态：
 
-验收：iOS 上「帮我下午 3 点加个提醒」端到端可用。
+- ✅ `before_tool_call` 接入 + 审批 UI：`approval.rs` 三级判定（high/medium）、
+  指纹白名单、批准后自动续跑（私聊 + 群聊断点恢复），见 §10
+- ✅ `tools/`：文件读写 + 快照撤回：`changes.rs`（写前快照、diff 记录、revert）
+- ✅ `env.rs`：bash 写围栏沙箱（2026-12-12）。`SandboxedExecutionEnv` 包装
+  `OsExecutionEnv`：`FileSystem` 全委托（read/write/edit 行为不变），
+  `Shell::exec/exec_streamed` 通过 `ShellExecOptions::shell = ShellOverride`
+  按 argv 直接 spawn `sandbox-exec -p <profile> /bin/bash -c <command>`（零转义）。
+  可写根 = workspace + 系统临时目录 + `~/.rpi-bot` + `RPI_BOT_SANDBOX_RW`
+  追加；`RPI_BOT_SANDBOX=off` 或机器上没有沙箱工具时退回直接执行；
+  Linux 走 `bwrap --ro-bind / /`（本机是 macOS，bwrap 分支未实测）。
+  系统提示词已注入沙箱边界说明，模型不会把「写不进去」当工具故障。
+- ⬜ iOS：`objc2-event-kit` 提醒/日历读写（§7 骨架已编译通过，真实实现
+  需要 `aarch64-apple-ios` 工具链 + 真机验证）
 
-### Phase 3：多 Bot 与记忆（3 周）
+验收：iOS 上「帮我下午 3 点加个提醒」端到端可用（依赖上面最后一项）。
 
-- `roster` / `router` / `sync` 模块。
-- 记忆表（自己建，库不提供）。
-- 群聊 UI + Handoff。
+### Phase 3：多 Bot 与记忆 —— 基座完成，跨设备部分归 Phase 4
 
-验收：iOS 群聊里有本地 Bot + 远端 Mac Bot，Mac 离线时本地 Bot 接管 `web_search` 任务。
+落地状态：
+
+- ✅ 记忆表（自己建，库不提供）：`memory.rs` 三层（user/bot/project），
+  模型侧 `MemoryTool` + 提示词注入 + 设置页管理
+- ✅ 群聊 UI：群创建/编辑、审批断点恢复整轮、per-bot 模型
+- ✅ `roster` / `router` 基座（2026-12-12）：`router.rs` 提供 `BotDescriptor`
+  （presence + 能力标签推导）与 `resolve_route` 全分支决策（本地执行 /
+  远程派发 / 同能力本地平替 / 延迟入队 / Unroutable）+ 单测。
+  与 §8.2 参考实现的差异：@ 指定的 Bot 不具备所需能力时按未指定处理；
+  没有任何 Bot 具备能力时返回 `Unroutable` 而不是假设 roster 非空。
+  单机阶段全部 `Local`，Phase 4 mesh 接入后只需往 roster 填
+  `RemoteOnline`/`RemoteOffline`
+- ⬜ `sync`（无中心同步，§9）：依赖 mesh 配对，归入 Phase 4
+- ⬜ Handoff：跨设备接管，同上
+
+验收：iOS 群聊里有本地 Bot + 远端 Mac Bot，Mac 离线时本地 Bot 接管
+`web_search` 任务（依赖 mesh）。
 
 ### Phase 4：Mesh 与 Daemon（3 周）
 

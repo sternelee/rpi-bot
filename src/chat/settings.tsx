@@ -33,6 +33,9 @@ function Segmented(props: {
   value: string;
   onChange: (id: string) => void;
 }) {
+  // 故意不用 Each：Each 的行只对 item() 响应，父组件的 props.value
+  // 变化不会重算行内的 on，选中态会永远停在初始项上。
+  // 固定几项直接 map，tab 变化整行重渲染。
   return (
     <View
       style={{
@@ -43,63 +46,59 @@ function Segmented(props: {
         backgroundColor: token("muted"),
       }}
     >
-      <Each of={props.items} key={(i) => i.id}>
-        {(item) => {
-          const it = item();
-          const on = props.value === it.id;
-          return (
-            <View
-              onPress={() => props.onChange(it.id)}
-              role="tab"
-              accessibilityLabel={it.label}
-              accessibilityState={{ selected: on }}
+      {props.items.map((it) => {
+        const on = props.value === it.id;
+        return (
+          <View
+            onPress={() => props.onChange(it.id)}
+            role="tab"
+            accessibilityLabel={it.label}
+            accessibilityState={{ selected: on }}
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 5,
+              height: 32,
+              borderRadius: 9,
+              // 选中：主题色的浅底 + 主题色文字，和未选中拉开差距
+              // （muted 轨道上的 background 底色几乎看不出区别）。
+              backgroundColor: on ? token("secondary") : "transparent",
+            }}
+          >
+            <Text
               style={{
-                flex: 1,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 5,
-                height: 32,
-                borderRadius: 9,
-                // 选中：亮底 + 描边 + 粗字，跟未选中拉开差距。
-                backgroundColor: on ? token("background") : "transparent",
-                borderWidth: on ? 1 : 0,
-                borderColor: on ? token("border") : "transparent",
+                fontSize: 13,
+                fontWeight: on ? "700" : "500",
+                color: on ? token("primary") : token("muted-foreground"),
               }}
             >
-              <Text
+              {it.label}
+            </Text>
+            {it.count !== undefined && it.count > 0 ? (
+              <View
                 style={{
-                  fontSize: 13,
-                  fontWeight: on ? "700" : "500",
-                  color: on ? token("foreground") : token("muted-foreground"),
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                  borderRadius: 7,
+                  backgroundColor: on ? token("primary") : token("border"),
                 }}
               >
-                {it.label}
-              </Text>
-              {it.count !== undefined && it.count > 0 ? (
-                <View
+                <Text
                   style={{
-                    paddingHorizontal: 5,
-                    paddingVertical: 1,
-                    borderRadius: 7,
-                    backgroundColor: on ? token("primary") : token("border"),
+                    fontSize: 10.5,
+                    fontWeight: "600",
+                    color: on ? token("primary-foreground") : token("muted-foreground"),
                   }}
                 >
-                  <Text
-                    style={{
-                      fontSize: 10.5,
-                      fontWeight: "600",
-                      color: on ? token("primary-foreground") : token("muted-foreground"),
-                    }}
-                  >
-                    {it.count}
-                  </Text>
-                </View>
-              ) : null}
-            </View>
-          );
-        }}
-      </Each>
+                  {it.count}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        );
+      })}
     </View>
   );
 }
@@ -287,6 +286,11 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
   const mcpCommand = signal("");
   const mcpArgs = signal("");
   const mcpEnv = signal("");
+  const mcpUrl = signal("");
+  const mcpHeaders = signal("");
+  const mcpDisabled = signal(false);
+  /** 新建时选的类型：stdio（本地命令）或 http（远程服务）。 */
+  const mcpKind = signal<"stdio" | "http">("stdio");
   /** 展开了工具列表的 server。 */
   const mcpOpen = signal<string | null>(null);
   /** 各 server 的工具名，按需拉。 */
@@ -296,41 +300,80 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
   refreshMcp();
 
   /** 打开「添加 MCP server」。 */
-  const beginMcpCreate = () => {
+  const beginMcpCreate = (kind: "stdio" | "http") => {
     mcpEditing.set("");
     mcpName.set("");
-    mcpCommand.set("npx");
-    mcpArgs.set("-y");
+    mcpKind.set(kind);
+    mcpCommand.set(kind === "stdio" ? "npx" : "");
+    mcpArgs.set(kind === "stdio" ? "-y" : "");
     mcpEnv.set("");
+    mcpUrl.set("");
+    mcpHeaders.set("");
+    mcpDisabled.set(false);
     error.set("");
   };
 
-  /** 打开某个 server 的编辑。 */
+  /** 打开某个 server 的编辑，回填它当前的配置。 */
   const beginMcpEdit = (name: string) => {
-    const cfg = Mcp.servers().find((x) => x.name === name);
     mcpEditing.set(name);
     mcpName.set(name);
-    // 配置里的 command/args/env 从文件读，servers() 只给状态，
-    // 所以这里留空让用户重填——比猜错强。
-    mcpCommand.set("");
-    mcpArgs.set("");
-    mcpEnv.set("");
     error.set("");
-    void cfg;
+    try {
+      const cfg = Mcp.config(name);
+      if (cfg) {
+        const isHttp = cfg.url.length > 0;
+        mcpKind.set(isHttp ? "http" : "stdio");
+        mcpCommand.set(cfg.command);
+        mcpArgs.set(cfg.args);
+        mcpEnv.set(cfg.env);
+        mcpUrl.set(cfg.url);
+        mcpHeaders.set(cfg.headers);
+        mcpDisabled.set(cfg.disabled);
+        // 不是本 app 配置的（不在 ~/.rpi/agent/mcp.json 里），
+        // 改不了——提示用户去原文件改。
+        if (!cfg.owned) {
+          error.set(`${name} 来自别的配置文件，只能看不能改。`);
+        }
+      } else {
+        mcpKind.set("stdio");
+        mcpCommand.set("");
+        mcpArgs.set("");
+        mcpEnv.set("");
+        mcpUrl.set("");
+        mcpHeaders.set("");
+        mcpDisabled.set(false);
+      }
+    } catch (e) {
+      error.set(String(e));
+      mcpCommand.set("");
+      mcpArgs.set("");
+      mcpEnv.set("");
+      mcpUrl.set("");
+      mcpHeaders.set("");
+      mcpDisabled.set(false);
+    }
   };
 
-  /** 保存 MCP server。 */
+  /** 保存 MCP server：按类型走 stdio 或 http 的保存路径。 */
   const saveMcp = () => {
     try {
-      const args = mcpArgs()
-        .split("\n")
-        .map((x) => x.trim())
-        .filter((x) => x.length > 0);
-      const env = mcpEnv()
-        .split("\n")
-        .map((x) => x.trim())
-        .filter((x) => x.length > 0);
-      Mcp.upsert(mcpName(), mcpCommand(), args, env);
+      if (mcpKind() === "http") {
+        const headers = mcpHeaders()
+          .split("\n")
+          .map((x) => x.trim())
+          .filter((x) => x.length > 0);
+        Mcp.upsertHttp(mcpName(), mcpUrl(), headers, mcpDisabled());
+      } else {
+        const args = mcpArgs()
+          .split("\n")
+          .map((x) => x.trim())
+          .filter((x) => x.length > 0);
+        const env = mcpEnv()
+          .split("\n")
+          .map((x) => x.trim())
+          .filter((x) => x.length > 0);
+        Mcp.upsert(mcpName(), mcpCommand(), args, env);
+      }
       refreshMcp();
       mcpEditing.set(null);
       error.set("");
@@ -570,11 +613,11 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
           <View style={{ gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <Text style={{ flex: 1, fontSize: 12.5, color: token("muted-foreground") }}>
-                增删改写 ~/.rpi-bot/mcp.json（优先级最高）。
+                增删改写 ~/.rpi/agent/mcp.json（rpi 本地配置，与 rpi 命令行共用）。
                 连上后它的工具会出现在 Bot 的工具列表里。
               </Text>
               <View
-                onPress={beginMcpCreate}
+                onPress={() => beginMcpCreate("stdio")}
                 role="button"
                 accessibilityLabel="添加 MCP server"
                 style={{
@@ -617,16 +660,20 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                     const tools = mcpTools()[s.name] ?? [];
                     return (
                       <Card
-                        color={s.connected ? "#12B886" : token("muted-foreground")}
-                        glyph="terminal"
+                        color={s.disabled ? "#F59F00" : s.connected ? "#12B886" : token("muted-foreground")}
+                        glyph={s.remote ? "globe" : "terminal"}
                         title={s.name}
                         note={
-                          s.connected
-                            ? `${s.toolCount} 个工具可用`
-                            : "未连接（下次建会话时重试）"
+                          s.disabled
+                            ? "已停用，不连接"
+                            : s.connected
+                              ? `${s.toolCount} 个工具可用`
+                              : s.remote
+                                ? "远程服务，未连接（下次建会话时重试）"
+                                : "未连接（下次建会话时重试）"
                         }
-                        badge={s.connected ? "已连接" : "未连接"}
-                        badgeTone={s.connected ? "on" : "off"}
+                        badge={s.disabled ? "已停用" : s.remote ? "远程" : s.connected ? "已连接" : "未连接"}
+                        badgeTone={s.disabled ? "off" : s.connected ? "on" : "off"}
                         action={open ? "收起" : "工具"}
                         onAction={() => toggleMcpTools(s.name)}
                       >
@@ -648,6 +695,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                               编辑
                             </Text>
                           </View>
+                          <If when={(() => { try { return Mcp.config(s.name)?.owned ?? false; } catch { return false; } })()}>
                           <View
                             onPress={() => {
                               try {
@@ -673,6 +721,7 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                               删除
                             </Text>
                           </View>
+                          </If>
                         </View>
 
                         <If when={open}>
@@ -947,6 +996,108 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
               />
             </View>
 
+            <If when={mcpEditing() === ""}>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <View
+                  onPress={() => mcpKind.set("stdio")}
+                  role="button"
+                  accessibilityLabel="类型 本地命令"
+                  style={{
+                    flex: 1,
+                    height: 34,
+                    borderRadius: 10,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: mcpKind() === "stdio" ? token("primary") : token("muted"),
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: "600",
+                      color: mcpKind() === "stdio" ? token("primary-foreground") : token("muted-foreground"),
+                    }}
+                  >
+                    本地命令
+                  </Text>
+                </View>
+                <View
+                  onPress={() => mcpKind.set("http")}
+                  role="button"
+                  accessibilityLabel="类型 远程服务"
+                  style={{
+                    flex: 1,
+                    height: 34,
+                    borderRadius: 10,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: mcpKind() === "http" ? token("primary") : token("muted"),
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 13,
+                      fontWeight: "600",
+                      color: mcpKind() === "http" ? token("primary-foreground") : token("muted-foreground"),
+                    }}
+                  >
+                    远程服务
+                  </Text>
+                </View>
+              </View>
+            </If>
+
+            <If when={mcpKind() === "http"}>
+              <>
+                <View style={{ gap: 6 }}>
+                  <Text style={{ fontSize: 12, color: token("muted-foreground") }}>URL</Text>
+                  <Input
+                    value={mcpUrl()}
+                    onChange={({ value }) => mcpUrl.set(value)}
+                    accessibilityLabel="MCP URL"
+                    placeholder="http://127.0.0.1:7331/mcp"
+                    style={{
+                      height: 38,
+                      fontSize: 13,
+                      fontFamily: "monospace",
+                      color: token("foreground"),
+                      placeholderColor: token("muted-foreground"),
+                      paddingHorizontal: 10,
+                      borderRadius: 9,
+                      backgroundColor: token("muted"),
+                    }}
+                  />
+                </View>
+
+                <View style={{ gap: 6 }}>
+                  <Text style={{ fontSize: 12, color: token("muted-foreground") }}>
+                    请求头（每行 Key: Value）
+                  </Text>
+                  <Input
+                    value={mcpHeaders()}
+                    onChange={({ value }) => mcpHeaders.set(value)}
+                    accessibilityLabel="MCP 请求头"
+                    multiline
+                    placeholder="Authorization: Bearer ..."
+                    style={{
+                      height: 60,
+                      fontSize: 13,
+                      lineHeight: 18,
+                      fontFamily: "monospace",
+                      color: token("foreground"),
+                      placeholderColor: token("muted-foreground"),
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderRadius: 9,
+                      backgroundColor: token("muted"),
+                    }}
+                  />
+                </View>
+              </>
+            </If>
+
+            <If when={mcpKind() === "stdio"}>
+              <>
             <View style={{ gap: 6 }}>
               <Text style={{ fontSize: 12, color: token("muted-foreground") }}>命令</Text>
               <Input
@@ -1015,8 +1166,33 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                 }}
               />
             </View>
+              </>
+            </If>
 
-            <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View
+                onPress={() => mcpDisabled.set(!mcpDisabled())}
+                role="button"
+                accessibilityLabel="MCP 停用开关"
+                style={{
+                  height: 30,
+                  paddingHorizontal: 12,
+                  borderRadius: 15,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: mcpDisabled() ? token("destructive") : token("muted"),
+                }}
+              >
+                <Text
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "600",
+                    color: mcpDisabled() ? "#FFFFFF" : token("muted-foreground"),
+                  }}
+                >
+                  {mcpDisabled() ? "已停用（点此启用）" : "启用中（点此停用）"}
+                </Text>
+              </View>
               <View style={{ flex: 1 }} />
               <View
                 onPress={() => mcpEditing.set(null)}

@@ -772,3 +772,82 @@ test("配色可点且保存", async () => {
   Bots.remove(b.id);
   expect(saved?.color).toBe(6);
 }, 40000);
+
+test("MCP 编辑回填配置", async () => {
+  const { Mcp } = await import("rpi-bot-native");
+
+  // 先建一个有完整配置的 server
+  Mcp.upsert("probe-mcp", "npx", ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], ["FOO=bar", "BAZ=qux"]);
+
+  // 直接读配置
+  const cfg = Mcp.config("probe-mcp");
+  console.log("config:", JSON.stringify(cfg));
+  expect(cfg).toBeTruthy();
+  expect(cfg!.command).toBe("npx");
+  expect(cfg!.args).toContain("server-filesystem");
+  expect(cfg!.env).toContain("FOO=bar");
+  expect(cfg!.owned).toBe(true);
+
+  // UI 回填：打开编辑弹层，输入框里应该是这些值
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  await app.press("设置");
+  await new Promise((r) => setTimeout(r, 300));
+  await app.press("MCP");
+  await new Promise((r) => setTimeout(r, 300));
+  await app.press("编辑 probe-mcp");
+  await new Promise((r) => setTimeout(r, 400));
+
+  const t = app.texts();
+  console.log("弹层标题:", t.includes("编辑 MCP server"));
+
+  // 改参数后保存，验证真的更新了
+  await app.type("MCP 命令", "node");
+  await app.press("保存 MCP");
+  await new Promise((r) => setTimeout(r, 400));
+
+  const after = Mcp.config("probe-mcp");
+  console.log("改后 command:", after?.command, "| args 还在:", after?.args.includes("server-filesystem"));
+  expect(after?.command).toContain("node");
+  // 参数没动过，应该保留
+  expect(after?.args).toContain("server-filesystem");
+
+  Mcp.remove("probe-mcp");
+}, 60000);
+
+test("MCP 配置：不存在的 server 返回 null", async () => {
+  const { Mcp } = await import("rpi-bot-native");
+  const cfg = Mcp.config("根本没这个");
+  console.log("不存在的 config:", cfg);
+  expect(cfg).toBeNull();
+}, 30000);
+
+test("设置页 Tab：高亮跟着点击走", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  await app.press("设置");
+  await new Promise((r) => setTimeout(r, 300));
+
+  // accessibilityState.selected 是唯一可靠的高亮信号（背景色拿不到）。
+  const sel = (label: string) => {
+    const t = JSON.stringify(app.accessibility());
+    const i = t.indexOf(`"label":"${label}"`);
+    if (i < 0) return null;
+    return t.slice(i, i + 120).includes('"selected":true');
+  };
+
+  // 初始：Bot 选中，其他都不是。
+  expect(sel("Bot")).toBe(true);
+  expect(sel("模型")).toBe(false);
+
+  // 点模型：模型选中，Bot 退下。
+  await app.press("模型");
+  await new Promise((r) => setTimeout(r, 400));
+  expect(sel("模型")).toBe(true);
+  expect(sel("Bot")).toBe(false);
+
+  // 再切一个：只有当前项选中（Each 行作用域不吃 props 更新的回归测试）。
+  await app.press("MCP");
+  await new Promise((r) => setTimeout(r, 400));
+  expect(sel("MCP")).toBe(true);
+  expect(sel("模型")).toBe(false);
+  expect(sel("Bot")).toBe(false);
+}, 60000);

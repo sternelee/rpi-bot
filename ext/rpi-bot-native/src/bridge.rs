@@ -14,7 +14,8 @@
 use nsh_core::prelude::*;
 use rpi_agent::AgentEvent;
 use rpi_ai::types::AssistantMessageEvent;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tokio::sync::mpsc;
 
 /// 推给 UI 的一条增量。
@@ -107,6 +108,23 @@ impl UiDelta {
             kind: "turnDone".into(),
             session_id: session_id.into(),
             text: String::new(),
+            call_id: String::new(),
+            is_error: false,
+            detail: String::new(),
+            speaker: String::new(),
+        }
+    }
+
+    /// 补发的收尾信号：本轮的 pump 已结束但从未发过 `turnDone`。
+    ///
+    /// harness 有几条路径不广播 `AgentEnd`（如最终助手消息没落盘时被
+    /// settle barrier 扣住、run 出错走 Err 分支），UI 只认 `turnDone`
+    /// 关 loading——丢了就永远转圈。调用方在 run 结束后补一条。
+    pub(crate) fn turn_done_recovered(session_id: &str) -> Self {
+        Self {
+            kind: "turnDone".into(),
+            session_id: session_id.into(),
+            text: "recovered".into(),
             call_id: String::new(),
             is_error: false,
             detail: String::new(),
@@ -241,6 +259,8 @@ pub(crate) fn spawn_pump_for(
     speaker: String,
 ) {
     let tx = channel().clone();
+    // 新一轮 pump：重置收尾标记（群聊里每个 Bot 一个 pump，各自跟踪）。
+    begin_turn(&session_id);
     tokio::spawn(async move {
         loop {
             let ev = match rx.recv().await {
@@ -307,6 +327,7 @@ pub(crate) fn spawn_pump_for(
                     }
                 }
                 AgentEvent::AgentEnd { .. } => {
+                    mark_turn_done(&session_id);
                     let _ = tx.send(UiDelta::turn_done(&session_id).with_speaker(&speaker));
                     break;
                 }
@@ -397,6 +418,43 @@ pub(crate) fn push_memory(session_id: &str, list: &[crate::memory::MemoryItem]) 
 /// 从别处（审批拦截器）往 channel 里塞一条增量。
 pub(crate) fn push(delta: UiDelta) {
     let _ = channel().send(delta);
+}
+
+/// 全局标记：本轮的 pump 是否发过 `turnDone`。
+///
+/// 每次 `spawn_pump_for` 启动时清零，发 `turnDone` 时置位；run 结束后
+/// 调用方用它决定要不要补发收尾信号。`Mutex<Option<bool>>` 般的
+/// 简单同步就够：只在本机 tokio 线程上读写。
+static TURN_DONE_SENT: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+
+fn turn_done_sent() -> &'static Mutex<HashMap<String, bool>> {
+    TURN_DONE_SENT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// pump 启动：重置该会话的标记。
+pub(crate) fn begin_turn(session_id: &str) {
+    turn_done_sent()
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), false);
+}
+
+/// pump 发出 `turnDone`：置位。
+fn mark_turn_done(session_id: &str) {
+    turn_done_sent()
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string(), true);
+}
+
+/// run 已结束：如果本轮 pump 从未发过 `turnDone`，补发一条，保证 UI
+/// 的 loading 一定能收尾。幂等：已发过就不重复。
+pub(crate) fn ensure_turn_done(session_id: &str) {
+    let mut map = turn_done_sent().lock().unwrap();
+    let sent = map.insert(session_id.to_string(), true);
+    if !sent.unwrap_or(false) {
+        let _ = channel().send(UiDelta::turn_done_recovered(session_id));
+    }
 }
 
 /// 拉一批增量给 UI。

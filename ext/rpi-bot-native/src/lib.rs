@@ -16,16 +16,18 @@ pub mod approval;
 pub mod bots;
 pub mod bridge;
 pub mod changes;
+pub mod env;
 pub mod groups;
 pub mod mcp;
 pub mod memory;
 pub mod models;
+pub mod router;
 pub mod runtime;
 pub mod tasks;
 
 use approval::PendingApproval;
 use groups::Group;
-use mcp::McpServerInfo;
+use mcp::{McpConfig, McpServerInfo};
 use changes::FileChange;
 use memory::MemoryItem;
 use models::ModelOption;
@@ -352,9 +354,19 @@ impl Mcp {
             .collect()
     }
 
-    /// 加或改一个 server。`args` / `env` 是每行一个。
+    /// 加或改一个 stdio server。`args` / `env` 是每行一个。
     pub fn upsert(name: String, command: String, args: Vec<String>, env: Vec<String>) -> Result<(), String> {
         mcp::upsert_server(&name, &command, args, env)
+    }
+
+    /// 加或改一个 http server。`headers` 每行 `Key: Value`，`disabled` 为 true 时保留配置但连接。
+    pub fn upsertHttp(name: String, url: String, headers: Vec<String>, disabled: bool) -> Result<(), String> {
+        mcp::upsert_http_server(&name, &url, headers, disabled)
+    }
+
+    /// 启用/停用一个 server（stdio 和 http 都适用）。
+    pub fn setDisabled(name: String, disabled: bool) -> Result<(), String> {
+        mcp::set_disabled(&name, disabled)
     }
 
     /// 删一个 server。
@@ -365,6 +377,11 @@ impl Mcp {
     /// 某个 server 的工具名列表（已连接时才有）。
     pub fn tools(name: String) -> Vec<String> {
         mcp::tools_of(&name)
+    }
+
+    /// 某个 server 的配置详情，给编辑弹层回填。找不到返回 null。
+    pub fn config(name: String) -> Option<McpConfig> {
+        mcp::config_of(&name)
     }
 }
 

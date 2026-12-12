@@ -273,6 +273,18 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
         workspace.display()
     ));
 
+    // bash 在写围栏沙箱里跑（crate::env）。把边界写进提示词，让模型别把
+    // 「写不进去」当成工具坏了，也知道怎么让用户放开。
+    if crate::env::SandboxedExecutionEnv::globally_active() {
+        out.push_str(
+            "\n\n## 沙箱\n\
+             bash 命令在写围栏沙箱里运行：整个进程树只能写 workspace、系统临时目录和 `~/.rpi-bot`，\
+             读取和网络不受限。往其他位置写会得到 Operation not permitted——这不是工具坏了。\
+             确实需要写 workspace 之外时，直接告诉用户要写哪个目录，\
+             让用户用 `RPI_BOT_SANDBOX_RW`（追加可写根）或 `RPI_BOT_SANDBOX=off`（关闭沙箱）放开。",
+        );
+    }
+
     if plan_only {
         out.push_str(
             "\n\n## 当前是「只规划」模式\n\
@@ -292,9 +304,12 @@ async fn build_tools(
     bot_name: &str,
     member_bot_ids: &[String],
 ) -> Vec<HarnessTool> {
-    let env = Arc::new(OsExecutionEnv::with_cwd(workspace.clone()));
-    let as_exec: Arc<dyn ExecutionEnv> = env.clone();
-    let as_mut: Arc<dyn MutatingEnv> = env;
+    // read/write/edit 用原始 Os env（行为不变）；bash 走沙箱包装：命令被
+    // 包进 macOS sandbox-exec / Linux bwrap 的写围栏（crate::env）。
+    let os_env = Arc::new(OsExecutionEnv::with_cwd(workspace.clone()));
+    let as_exec: Arc<dyn ExecutionEnv> =
+        Arc::new(crate::env::SandboxedExecutionEnv::new(os_env.clone()));
+    let as_mut: Arc<dyn MutatingEnv> = os_env;
     let ctx = ExecutionToolContext::new(as_exec, Some(as_mut));
 
     let mut tools = vec![
@@ -645,9 +660,11 @@ pub async fn send_prompt(text: String) -> Result<String, String> {
     let result = harness
         .prompt_text(&text, Vec::new())
         .await
-        .map_err(|e| format!("运行失败：{e}"))?;
-
-    Ok(result.run_id)
+        .map_err(|e| format!("运行失败：{e}"));
+    // run 结束：若 settle barrier 扣住了 AgentEnd（最终消息没落盘等），
+    // pump 永远等不到收尾事件——补一条，UI 的 loading 才能停下来。
+    bridge::ensure_turn_done(&session_id);
+    result.map(|r| r.run_id)
 }
 
 /// 在群里发一条消息：成员依次回应。
@@ -674,7 +691,9 @@ pub async fn send_group_prompt(text: String) -> Result<String, String> {
         bridge::spawn_pump(rx, sid);
     });
 
-    run_group_round(&group, &text, group.bot_ids.clone(), String::new()).await
+    let result = run_group_round(&group, &text, group.bot_ids.clone(), String::new()).await;
+    bridge::ensure_turn_done(&group_id);
+    result
 }
 
 /// 跑一轮群聊：从 `remaining` 里的 Bot 开始，依次发言。
@@ -855,6 +874,7 @@ async fn resume_group_round(
     ));
 
     run_group_round(&group, &cp.text, cp.remaining, transcript).await?;
+    bridge::ensure_turn_done(&cp.group_id);
     Ok(())
 }
 
@@ -949,12 +969,12 @@ pub async fn approve_and_resume(id: String) -> Result<(), String> {
         bridge::spawn_pump(rx, sid);
     });
 
-    harness
+    let result = harness
         .prompt_text(&prompt, Vec::new())
         .await
-        .map_err(|e| format!("续跑失败：{e}"))?;
-
-    Ok(())
+        .map_err(|e| format!("续跑失败：{e}"));
+    bridge::ensure_turn_done(&session);
+    result.map(|_| ())
 }
 
 /// 运行中插话。

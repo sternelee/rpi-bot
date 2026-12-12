@@ -384,6 +384,19 @@ function App() {
     } catch (e) {
       if (liveId()) freeze("error", String(e));
       else running.set(false);
+      return;
+    }
+    // send 返回 = Rust 侧整轮已结束。正常时 turnDone 已由 pump 送进
+    // （AgentEnd → freeze），这里只剩极短时间差。若 pump 失联（settle
+    // barrier 扣住 AgentEnd 等）turnDone 永远不来，loading 和光标
+    // 就永远挂着——宽限 1.5s 后还挂着就强制收尾。
+    const sid = liveId();
+    if (sid !== null && running()) {
+      setTimeout(() => {
+        if (liveId() === sid && running()) {
+          freeze("done");
+        }
+      }, 1500);
     }
   };
 
