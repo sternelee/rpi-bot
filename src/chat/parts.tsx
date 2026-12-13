@@ -1,5 +1,5 @@
 // 聊天界面的可复用部件：气泡、工具卡、思考块、错误行。
-import { Text, token, View } from "nsh";
+import { signal, Text, token, View } from "nsh";
 import { BotAvatar } from "./avatar";
 import { Glyph, type GlyphName } from "./glyphs";
 
@@ -310,9 +310,12 @@ export function ApprovalCard(props: {
   /** 群聊里显示 Bot 头像。 */
   botColor?: number;
   onApprove: () => void;
+  /** 「本轮允许」：本轮内同类型工具不再逐条询问。 */
+  onApproveRound?: () => void;
   onDeny: () => void;
 }) {
   const high = props.level === "high";
+  const whyOpen = signal(false);
   return (
     <View
       style={{
@@ -385,6 +388,31 @@ export function ApprovalCard(props: {
         >
           <Text style={{ fontSize: 13, color: token("foreground") }}>拒绝</Text>
         </View>
+        {props.onApproveRound ? (
+          <View
+            onPress={props.onApproveRound}
+            role="button"
+            accessibilityLabel="本轮允许"
+            style={{
+              height: 34,
+              paddingHorizontal: 14,
+              borderRadius: 17,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: token("secondary"),
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 13,
+                fontWeight: "600",
+                color: token("secondary-foreground"),
+              }}
+            >
+              本轮允许
+            </Text>
+          </View>
+        ) : null}
         <View
           onPress={props.onApprove}
           role="button"
@@ -409,6 +437,23 @@ export function ApprovalCard(props: {
           </Text>
         </View>
       </View>
+
+      <View
+        onPress={() => whyOpen.set(!whyOpen())}
+        role="button"
+        accessibilityLabel="为什么需要确认"
+        style={{ alignSelf: "flex-start" }}
+      >
+        <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+          {whyOpen() ? "收起" : "为什么需要确认？"}
+        </Text>
+      </View>
+      {whyOpen() ? (
+        <Text style={{ fontSize: 12, lineHeight: 17, color: token("muted-foreground") }}>
+          {props.reason}。危险等级：{props.level === "high" ? "高" : "中"}。允许只是放行这一次调用，
+          不会给 Bot 永久授权；点「本轮允许」会让本轮内同类型工具不再逐条询问。
+        </Text>
+      ) : null}
     </View>
   );
 }
@@ -559,6 +604,57 @@ export function UsageBar(props: {
       {cell(String(props.requests), "模型请求")}
       {cell(`${props.input + props.output}`, "token")}
       {cell(time, "运行时间")}
+    </View>
+  );
+}
+
+/** 一轮结束后折叠的执行回执：工具、审批、耗时。点击展开详细统计。 */
+export function ReceiptCard(props: {
+  requests: number;
+  input: number;
+  output: number;
+  tools: number;
+  approvals: number;
+  ms: number;
+}) {
+  const open = signal(false);
+  const secs = Math.max(0, Math.round(props.ms / 1000));
+  const time = secs >= 60 ? `${Math.floor(secs / 60)} 分 ${secs % 60} 秒` : `${secs} 秒`;
+  return (
+    <View
+      style={{
+        marginTop: 4,
+        borderRadius: 10,
+        backgroundColor: token("muted"),
+        paddingHorizontal: 10,
+        paddingVertical: 7,
+        gap: 4,
+      }}
+    >
+      <View
+        onPress={() => open.set(!open())}
+        role="button"
+        accessibilityLabel="执行回执"
+        style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
+      >
+        <Glyph name="check" size={13} tint={token("muted-foreground")} />
+        <Text style={{ flex: 1, fontSize: 12, color: token("muted-foreground") }}>
+          {props.tools} 个工具 · {props.approvals} 次审批 · {time}
+        </Text>
+        <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+          {open() ? "收起" : "详情"}
+        </Text>
+      </View>
+      {open() ? (
+        <View style={{ gap: 2 }}>
+          <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+            模型请求 {props.requests} · 输入 {props.input} · 输出 {props.output} token
+          </Text>
+          <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>
+            运行时间 {time}
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }

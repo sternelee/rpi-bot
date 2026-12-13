@@ -1,6 +1,5 @@
 // Bot 头像：圆形底色 + 两只眼睛，对齐 pibot.space 的视觉语言。
-import { Text, token, View } from "nsh";
-import { Glyph } from "./glyphs";
+import { token, View } from "nsh";
 
 /** 8 个预设色，按 Bot 的 `color` 索引。 */
 const palette = [
@@ -61,77 +60,41 @@ export function BotAvatar(props: { color: number; size?: number; online?: boolea
   );
 }
 
-/** 侧边栏的一行：头像 + 名字 + 副标题 + 时间。 */
-export function BotRow(props: {
-  name: string;
-  subtitle: string;
-  color: number;
-  time?: string;
-  selected: boolean;
-  onPress: () => void;
-  /** 有它才显示右侧的编辑按钮（群行用）。 */
-  onEdit?: () => void;
-}) {
+/**
+ * 群的头像：把前两个成员的 Bot 头像斜着叠在一起，各带一圈底色隔开。
+ * 只有一个成员就退化成那个成员的头像。
+ */
+export function GroupAvatar(props: { colors: number[]; size?: number }) {
+  const s = props.size ?? 36;
+  const colors = props.colors.length > 0 ? props.colors : [0];
+  if (colors.length === 1) return <BotAvatar color={colors[0]} size={s} />;
+  const d = Math.round(s * 0.68);
   return (
-    <View
-      onPress={props.onPress}
-      role="button"
-      accessibilityLabel={props.name}
-      accessibilityState={{ selected: props.selected }}
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 11,
-        paddingHorizontal: 10,
-        paddingVertical: 9,
-        borderRadius: 12,
-        backgroundColor: props.selected ? token("muted") : "transparent",
-      }}
-    >
-      <BotAvatar color={props.color} size={38} />
-      <View style={{ flex: 1, gap: 2 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text
-            style={{
-              flex: 1,
-              fontSize: 14.5,
-              fontWeight: "600",
-              color: token("foreground"),
-              numberOfLines: 1,
-            }}
-          >
-            {props.name}
-          </Text>
-          {props.time ? (
-            <Text style={{ fontSize: 11.5, color: token("muted-foreground") }}>{props.time}</Text>
-          ) : null}
-        </View>
-        <Text
-          style={{
-            fontSize: 12.5,
-            color: token("muted-foreground"),
-            numberOfLines: 1,
-          }}
-        >
-          {props.subtitle}
-        </Text>
+    <View style={{ width: s, height: s }}>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          padding: 2,
+          borderRadius: 99,
+          backgroundColor: token("background"),
+        }}
+      >
+        <BotAvatar color={colors[0]} size={d} />
       </View>
-      {props.onEdit ? (
-        <View
-          onPress={props.onEdit}
-          role="button"
-          accessibilityLabel={`编辑 ${props.name}`}
-          style={{
-            width: 26,
-            height: 26,
-            alignItems: "center",
-            justifyContent: "center",
-            borderRadius: 13,
-          }}
-        >
-          <Glyph name="caret-down" size={12} tint={token("muted-foreground")} />
-        </View>
-      ) : null}
+      <View
+        style={{
+          position: "absolute",
+          right: 0,
+          bottom: 0,
+          padding: 2,
+          borderRadius: 99,
+          backgroundColor: token("background"),
+        }}
+      >
+        <BotAvatar color={colors[1]} size={d} />
+      </View>
     </View>
   );
 }

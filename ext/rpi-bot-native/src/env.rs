@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 use rpi_tools::env::{AppendFile, ReadFile, ShellOverride};
 use rpi_tools::{
-    ExecutionEnv, FileContent, FileInfo, FileKind, FileSystem, Shell, ShellExecOptions,
-    ShellOutput, WriterLease,
+    ExecutionEnv, FileContent, FileInfo, FileSystem, Shell, ShellExecOptions, ShellOutput,
+    WriterLease,
 };
 use rpi_tools::error::{ExecutionError, FileError};
 

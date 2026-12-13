@@ -26,14 +26,26 @@ import {
   Bridge,
   Changes,
   Groups,
+  Projects,
+  Sessions,
   Tasks,
   type BotProfile,
+  type BackgroundJob,
   type FileChange,
   type Group,
+  type Project,
   type TaskItem,
   type UiDelta,
 } from "rpi-bot-native";
-import { BotAvatar, BotRow } from "./src/chat/avatar";
+import { BotAvatar } from "./src/chat/avatar";
+import {
+  ago,
+  BuddyRow,
+  NavRow,
+  ProjectHeader,
+  SectionHeader,
+  SessionCard,
+} from "./src/chat/sidebar";
 import { Glyph } from "./src/chat/glyphs";
 import {
   ApprovalCard,
@@ -43,6 +55,7 @@ import {
   ModeSwitch,
   UsageBar,
   ErrorRow,
+  ReceiptCard,
   Spinner,
   SuggestionCard,
   ThinkingBlock,
@@ -52,7 +65,9 @@ import {
 import { GroupEditor } from "./src/chat/group-editor";
 import { ChangesPanel } from "./src/chat/changes-panel";
 import { TaskPanel } from "./src/chat/task-panel";
+import { BackgroundPanel } from "./src/chat/background-panel";
 import { SettingsScreen } from "./src/chat/settings";
+import { ProjectsSheet } from "./src/chat/projects";
 import { A2uiSurface } from "./src/chat/a2ui";
 import { a2uiStore, type A2uiAction } from "./src/chat/a2ui-core";
 
@@ -68,6 +83,8 @@ interface ToolItem {
 
 interface Message {
   id: string;
+  /** 这条消息的毫秒时间戳：会话卡片上的「多久之前」用它。 */
+  at: number;
   role: "user" | "assistant";
   /** 群聊里这条是谁说的（bot id）。私聊为空。 */
   speaker?: string;
@@ -82,6 +99,15 @@ interface Message {
   surfaces: string[];
   status: "streaming" | "done" | "error" | "stopped";
   error?: string;
+  /** 本轮执行回执：一轮结束后冻结的统计。 */
+  receipt?: {
+    requests: number;
+    input: number;
+    output: number;
+    tools: number;
+    approvals: number;
+    ms: number;
+  };
 }
 
 interface ApprovalItem {
@@ -98,6 +124,60 @@ interface ApprovalItem {
 /** 每个 Bot 的会话历史，切回来还在。 */
 type Histories = Record<string, Message[]>;
 
+/** 把 UI 消息列表落进 SQLite。失败只打日志，不打断对话。 */
+const persistMessages = (owner: string, list: Message[]) => {
+  try {
+    Sessions.save(
+      owner,
+      list.map((m) => ({
+        id: m.id,
+        at: m.at,
+        role: m.role,
+        speaker: m.speaker ?? "",
+        text: m.text,
+        thinking: m.thinking,
+        tools: JSON.stringify(m.tools),
+        status: m.status === "streaming" ? "done" : m.status,
+        error: m.error ?? "",
+      })),
+    );
+  } catch (e) {
+    console.warn("[sessions]", e);
+  }
+};
+
+/** 从 SQLite 恢复某个会话键的消息。恢复失败返回空列表。 */
+const restoreMessages = (owner: string): Message[] => {
+  try {
+    return Sessions.messages(owner).map((m) => {
+      let tools: ToolItem[] = [];
+      try {
+        tools = JSON.parse(m.tools) as ToolItem[];
+      } catch {
+        // 旧数据没存 tools 或格式不对，就当没有。
+      }
+      return {
+        id: m.id,
+        at: m.at,
+        role: m.role === "assistant" ? ("assistant" as const) : ("user" as const),
+        speaker: m.speaker || undefined,
+        text: m.text,
+        thinking: m.thinking,
+        thinkingOpen: false,
+        thinkingSeconds: null,
+        tools,
+        approvals: [],
+        surfaces: [],
+        status: m.status === "error" ? ("error" as const) : ("done" as const),
+        error: m.error || undefined,
+      };
+    });
+  } catch (e) {
+    console.warn("[sessions]", e);
+    return [];
+  }
+};
+
 const suggestions = [
   { glyph: "globe" as const, title: "查一下最新资料", note: "联网搜索并总结要点", prompt: "帮我查一下 Rust 1.88 有哪些新特性，用要点总结。" },
   { glyph: "terminal" as const, title: "写段代码", note: "生成并解释实现", prompt: "用 Rust 写一个带超时和重试的 HTTP 请求函数，并解释关键点。" },
@@ -112,25 +192,14 @@ function App() {
   const nextId = () => `m${seq++}`;
 
   const botList = signal<BotProfile[]>(Bots.list());
+  /** 项目：一个目录。当前项目决定 Bot 在哪干活。 */
+  const projectList = signal<Project[]>(Projects.list());
+  const project = signal<Project | null>(Projects.current());
+  const projectSheet = signal(false);
   const currentBot = signal(Bridge.currentBot());
   const groupList = signal<Group[]>(Groups.list());
   const groups = (): Group[] => groupList();
 
-  /** 侧边栏列表：群和单聊合成一个数组，用单个 Each 渲染。 */
-  type Row =
-    | { kind: "header"; id: string; label: string }
-    | { kind: "group"; id: string; group: Group }
-    | { kind: "bot"; id: string; bot: BotProfile };
-
-  const sidebarRows = (): Row[] => {
-    const out: Row[] = [];
-    const gs = groups();
-    if (gs.length > 0 && filter() !== "recent") {
-      for (const g of gs) out.push({ kind: "group", id: `g-${g.id}`, group: g });
-    }
-    for (const b of filteredBots()) out.push({ kind: "bot", id: `b-${b.id}`, bot: b });
-    return out;
-  };
   const currentGroup = signal(Bridge.currentGroup());
   /** 群编辑器：`undefined` 关闭，`null` 新建，Group 编辑。 */
   const groupEditor = signal<Group | null | undefined>(undefined);
@@ -140,6 +209,8 @@ function App() {
   const tasksHidden = signal(false);
   /** 文件改动列表。 */
   const fileChanges = signal<FileChange[]>([]);
+  /** 后台命令列表。 */
+  const backgrounds = signal<BackgroundJob[]>([]);
   const changesHidden = signal(false);
   const histories = signal<Histories>({});
   const draft = signal("");
@@ -150,10 +221,21 @@ function App() {
   const query = signal("");
   /** 侧边栏筛选：all / pending（有待审批）/ recent（今天聊过）。 */
   const filter = signal<"all" | "pending" | "recent">("all");
+  /** 待审批的危险调用：Bots 行的角标和「待办」筛选都看它。 */
+  const pending = signal(Approvals.pending());
+  const refreshPending = () => pending.set(Approvals.pending());
+  /** Bots 版块是否展开到全部。 */
+  const buddiesExpanded = signal(false);
+  /** 当前项目下面的会话列表是否展开。 */
+  const projectOpen = signal(true);
+  /** 切项目失败的原因（目录被删了之类）。 */
+  const projectError = signal("");
   /** 执行模式：execute 正常干活，plan 只规划。 */
   const mode = signal(Bridge.mode());
   /** 这一轮的用量统计。 */
   const usage = signal({ requests: 0, input: 0, output: 0, tools: 0, ms: 0 });
+  /** 本轮审批计数：approval 事件推一次就加一。 */
+  let approvalCount = 0;
   let runStartedAt = 0;
   const drawer = signal(false);
   const settings = signal(false);
@@ -194,14 +276,20 @@ function App() {
     }
   };
 
-  /** 当前会话的 key：在群里是群 id，私聊是 bot id。 */
-  const sessionKey = () => currentGroup() || currentBot();
+  /**
+   * 当前会话的 key：`<项目 id>/<群或 Bot id>`。
+   *
+   * Rust 侧用同一个格式（`runtime::session_key`）：事件按它路由，任务、文件改动、
+   * 界面也都挂在它下面，所以切项目天然隔离。
+   */
+  const sessionKey = () => `${project()?.id ?? ""}/${currentGroup() || currentBot()}`;
 
   /** 当前会话的消息列表。 */
   const messages = (): Message[] => histories()[sessionKey()] ?? [];
 
   const setMessages = (list: Message[]) => {
     histories.set({ ...histories(), [sessionKey()]: list });
+    persistMessages(sessionKey(), list);
   };
 
   const inGroup = () => currentGroup() !== "";
@@ -225,6 +313,7 @@ function App() {
 
     const final: Message = {
       id: liveId() || nextId(),
+      at: Date.now(),
       role: "assistant",
       speaker: speaker || undefined,
       text,
@@ -238,6 +327,14 @@ function App() {
       surfaces: liveSurfaces(),
       status,
       error,
+      receipt: {
+        requests: usage().requests,
+        input: usage().input,
+        output: usage().output,
+        tools: usage().tools,
+        approvals: approvalCount,
+        ms: runStartedAt > 0 ? Date.now() - runStartedAt : usage().ms,
+      },
     };
 
     const list = messages();
@@ -251,6 +348,7 @@ function App() {
     liveApprovals.set([]);
     liveSurfaces.set([]);
     liveThinkingSeconds.set(null);
+    approvalCount = 0;
   };
 
   /** 群聊里换人说话时，把上一个人的内容落成一条消息。 */
@@ -294,6 +392,7 @@ function App() {
       ...messages(),
       {
         id: nextId(),
+        at: Date.now(),
         role: "assistant",
         text: "",
         thinking: "",
@@ -351,6 +450,12 @@ function App() {
         } catch {
           // 解析失败就忽略，不影响对话。
         }
+      } else if (d.kind === "background") {
+        try {
+          backgrounds.set(JSON.parse(d.detail) as BackgroundJob[]);
+        } catch {
+          // 解析失败就忽略，不影响对话。
+        }
       } else if (d.kind === "approval") {
         // detail 是「原因｜命令｜bot_id｜bot_name」。
         const parts = d.detail.split("｜");
@@ -370,7 +475,9 @@ function App() {
         // 同一条不重复入列（模型可能重试同一调用）。
         if (!liveApprovals().some((a) => a.id === item.id)) {
           liveApprovals.set([...liveApprovals(), item]);
+          approvalCount += 1;
         }
+        refreshPending();
       } else if (d.kind === "a2ui") {
         // A2UI 消息：交给内核更新 surface。新界面挂到当前这条回复上；
         // 别的会话的界面只更新数据，等切过去时再显示。
@@ -441,6 +548,7 @@ function App() {
     pendingThinking = "";
     runStartedAt = Date.now();
     usage.set({ requests: 0, input: 0, output: 0, tools: 0, ms: 0 });
+    approvalCount = 0;
     void pump();
   };
 
@@ -465,6 +573,7 @@ function App() {
       ...messages(),
       {
         id: nextId(),
+        at: Date.now(),
         role: "user",
         text: action.display,
         thinking: "",
@@ -496,7 +605,7 @@ function App() {
 
     setMessages([
       ...messages(),
-      { id: nextId(), role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "done" },
+      { id: nextId(), at: Date.now(), role: "user", text: body, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "done" },
     ]);
     draft.set("");
     beginTurn();
@@ -525,14 +634,14 @@ function App() {
     draft.set("");
     setMessages([
       ...messages(),
-      { id: nextId(), role: "user", text: `（插话）${body}`, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "done" },
+      { id: nextId(), at: Date.now(), role: "user", text: `（插话）${body}`, thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "done" },
     ]);
     try {
       await Bridge.steer(body);
     } catch (e) {
       setMessages([
         ...messages(),
-        { id: nextId(), role: "assistant", text: "", thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "error", error: String(e) },
+        { id: nextId(), at: Date.now(), role: "assistant", text: "", thinking: "", thinkingOpen: false, thinkingSeconds: null, tools: [], approvals: [], surfaces: [], status: "error", error: String(e) },
       ]);
     }
   };
@@ -554,6 +663,11 @@ function App() {
     currentGroup.set("");
     currentBot.set(id);
     drawer.set(false);
+    // 从 SQLite 恢复这个 Bot 在当前项目的历史消息（没有就从空开始）。
+    histories.set({
+      ...histories(),
+      [`${project()?.id ?? ""}/${id}`]: restoreMessages(`${project()?.id ?? ""}/${id}`),
+    });
     following.set(true);
     tasks.set(Tasks.list(id));
     tasksHidden.set(false);
@@ -566,11 +680,73 @@ function App() {
     Bridge.selectGroup(id);
     currentGroup.set(id);
     drawer.set(false);
+    histories.set({
+      ...histories(),
+      [`${project()?.id ?? ""}/${id}`]: restoreMessages(`${project()?.id ?? ""}/${id}`),
+    });
     following.set(true);
     tasks.set(Tasks.list(id));
     tasksHidden.set(false);
     fileChanges.set(Changes.list(id));
     changesHidden.set(false);
+  };
+
+  /** 切项目：工作目录、会话、待审批全跟着换。 */
+  const switchProject = (id: string) => {
+    if (running()) return;
+    try {
+      const p = Projects.open(id);
+      project.set(p);
+      projectList.set(Projects.list());
+      projectSheet.set(false);
+      histories.set({
+        ...histories(),
+        [`${id}/${inGroup() ? currentGroup() : currentBot()}`]: restoreMessages(
+          `${id}/${inGroup() ? currentGroup() : currentBot()}`,
+        ),
+      });
+      following.set(true);
+      // 新项目的任务与改动（键里带项目 id，互不影响）。
+      tasks.set(Tasks.list(sessionKey()));
+      fileChanges.set(Changes.list(sessionKey()));
+    } catch (e) {
+      // 目录被删了之类：留在原项目，把原因带回去还给面板显示。
+      throw e;
+    }
+  };
+
+  /** 添加一个目录并切过去。 */
+  const addProject = (name: string, path: string) => {
+    if (running()) return;
+    const p = Projects.openPath(name, path);
+    project.set(p);
+    projectList.set(Projects.list());
+    projectSheet.set(false);
+    histories.set({
+      ...histories(),
+      [`${p.id}/${inGroup() ? currentGroup() : currentBot()}`]: restoreMessages(
+        `${p.id}/${inGroup() ? currentGroup() : currentBot()}`,
+      ),
+    });
+    following.set(true);
+    tasks.set(Tasks.list(sessionKey()));
+    fileChanges.set(Changes.list(sessionKey()));
+  };
+
+  const removeProject = (id: string) => {
+    Projects.remove(id);
+    projectList.set(Projects.list());
+  };
+
+  /** 侧边栏里点项目名：切过去。切不过去（目录没了）就把原因显示在版块里。 */
+  const openProject = (id: string) => {
+    try {
+      switchProject(id);
+      projectError.set("");
+      projectOpen.set(true);
+    } catch (e) {
+      projectError.set(String(e));
+    }
   };
 
   const newChat = () => {
@@ -585,6 +761,11 @@ function App() {
     // 这个会话生成过的界面也一并清掉。
     A2ui.forget(sessionKey());
     a2uiStore.removeSession(sessionKey());
+    try {
+      Sessions.clear(sessionKey());
+    } catch {
+      // 清库失败不该挡住 UI 重置。
+    }
     setMessages([]);
     Tasks.clear(sessionKey());
     Changes.clear(sessionKey());
@@ -606,6 +787,7 @@ function App() {
       ...list,
       {
         id,
+        at: Date.now(),
         role: "assistant",
         speaker: liveSpeaker() || undefined,
         text: liveText(),
@@ -620,20 +802,111 @@ function App() {
     ];
   };
 
-  const pendingCount = () => Approvals.pending().length;
+  const pendingCount = () => pending().length;
 
-  const filteredBots = () => {
+  /** Bots 版块的一行：群或单个 Bot。 */
+  type Buddy =
+    | { kind: "group"; id: string; group: Group }
+    | { kind: "bot"; id: string; bot: BotProfile };
+
+  /** Bots 版块超过这么多行就折叠成「显示全部 N」。 */
+  const BUDDY_LIMIT = 5;
+
+  /** 当前项目里这个会话的消息。 */
+  const chatOf = (chatId: string): Message[] =>
+    histories()[`${project()?.id ?? ""}/${chatId}`] ?? [];
+
+  /** 这些 Bot 有几个等用户处理的危险调用。 */
+  const pendingFor = (botIds: string[]): number =>
+    pending().filter((p) => botIds.includes(p.botId)).length;
+
+  /** Bots 版块：群在前、Bot 在后。搜索和筛选都作用在这一列上。 */
+  const buddyList = (): Buddy[] => {
     const q = query().trim().toLowerCase();
-    let list = botList();
-    if (q) {
-      list = list.filter(
-        (b) => b.name.toLowerCase().includes(q) || b.subtitle.toLowerCase().includes(q),
-      );
+    const f = filter();
+    const out: Buddy[] = [];
+    for (const g of groups()) {
+      const members = g.botIds
+        .map((id) => botOf(id))
+        .filter((m): m is BotProfile => Boolean(m));
+      const text = (g.name + " " + members.map((m) => m.name).join(" ")).toLowerCase();
+      if (q && !text.includes(q)) continue;
+      if (f === "pending" && pendingFor(g.botIds) === 0) continue;
+      if (f === "recent" && chatOf(g.id).length === 0) continue;
+      out.push({ kind: "group", id: g.id, group: g });
     }
-    if (filter() === "recent") {
-      list = list.filter((b) => (histories()[b.id] ?? []).length > 0);
+    for (const b of botList()) {
+      if (q && !b.name.toLowerCase().includes(q) && !b.subtitle.toLowerCase().includes(q)) continue;
+      if (f === "pending" && pendingFor([b.id]) === 0) continue;
+      if (f === "recent" && chatOf(b.id).length === 0) continue;
+      out.push({ kind: "bot", id: b.id, bot: b });
     }
-    return list;
+    return out;
+  };
+
+  /** 折叠：只有不搜索、不筛选时才收成前几行。 */
+  const visibleBuddies = (): Buddy[] => {
+    const list = buddyList();
+    if (buddiesExpanded() || query().trim() !== "" || filter() !== "all") return list;
+    return list.slice(0, BUDDY_LIMIT);
+  };
+
+  const showAllRow = () =>
+    buddyList().length > BUDDY_LIMIT && query().trim() === "" && filter() === "all";
+
+  /** Projects 版块里的一行会话。 */
+  interface SessionRow {
+    key: string;
+    chatId: string;
+    kind: "bot" | "group";
+    title: string;
+    preview: string;
+    at: number;
+  }
+
+  /** 一个会话最后一句话的预览。 */
+  const previewOf = (list: Message[]): string => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const t = list[i].text.replace(/\s+/g, " ").trim();
+      if (t.length > 0) return t;
+    }
+    const last = list[list.length - 1];
+    if (last && last.surfaces.length > 0) return "生成了一段界面";
+    if (last && last.error) return last.error;
+    return "…";
+  };
+
+  /** 某个项目里聊过的会话，最近的在前。 */
+  const sessionsOf = (projectId: string): SessionRow[] => {
+    const h = histories();
+    const out: SessionRow[] = [];
+    for (const key of Object.keys(h)) {
+      const cut = key.indexOf("/");
+      if (cut < 0 || key.slice(0, cut) !== projectId) continue;
+      const chatId = key.slice(cut + 1);
+      const list = h[key];
+      if (!list || list.length === 0) continue;
+      const g = groupOf(chatId);
+      const b = g ? undefined : botOf(chatId);
+      if (!g && !b) continue; // Bot 或群被删了
+      out.push({
+        key,
+        chatId,
+        kind: g ? "group" : "bot",
+        title: g ? g.name : (b as BotProfile).name,
+        preview: previewOf(list),
+        at: list[list.length - 1].at,
+      });
+    }
+    out.sort((x, y) => y.at - x.at);
+    return out;
+  };
+
+  /** Bots 行右侧的元信息：这个会话上次聊是什么时候。 */
+  const metaOf = (chatId: string): string | undefined => {
+    const list = chatOf(chatId);
+    const last = list[list.length - 1];
+    return last ? ago(last.at) : undefined;
   };
 
   const renderMessage = (m: () => Message) => {
@@ -703,6 +976,7 @@ function App() {
                           ...messages(),
                           {
                             id: nextId(),
+                            at: Date.now(),
                             role: "assistant",
                             text: "",
                             thinking: "",
@@ -716,10 +990,51 @@ function App() {
                           },
                         ]);
                       })
-                      .finally(() => running.set(false));
+                      .finally(() => {
+                        refreshPending();
+                        running.set(false);
+                      });
+                  }}
+                  onApproveRound={() => {
+                    const id = a().id;
+                    setMessages(
+                      messages().map((x) =>
+                        x.id === m().id
+                          ? { ...x, approvals: x.approvals.filter((y) => y.id !== id) }
+                          : x,
+                      ),
+                    );
+                    liveApprovals.set(liveApprovals().filter((y) => y.id !== id));
+                    running.set(true);
+                    void pump();
+                    Approvals.approveRound(id)
+                      .catch((e) => {
+                        setMessages([
+                          ...messages(),
+                          {
+                            id: nextId(),
+                            at: Date.now(),
+                            role: "assistant",
+                            text: "",
+                            thinking: "",
+                            thinkingOpen: false,
+                            thinkingSeconds: null,
+                            tools: [],
+                            approvals: [],
+                            surfaces: [],
+                            status: "error",
+                            error: `续跑失败：${e}`,
+                          },
+                        ]);
+                      })
+                      .finally(() => {
+                        refreshPending();
+                        running.set(false);
+                      });
                   }}
                   onDeny={() => {
                     Approvals.deny(a().id);
+                    refreshPending();
                     setMessages(
                       messages().map((x) =>
                         x.id === m().id
@@ -785,6 +1100,17 @@ function App() {
             <Text style={{ fontSize: 12, color: token("muted-foreground") }}>已停止</Text>
           </View>
         ) : null}
+
+        {m().receipt && m().status === "done" ? (
+          <ReceiptCard
+            requests={m().receipt!.requests}
+            input={m().receipt!.input}
+            output={m().receipt!.output}
+            tools={m().receipt!.tools}
+            approvals={m().receipt!.approvals}
+            ms={m().receipt!.ms}
+          />
+        ) : null}
       </View>
     );
   };
@@ -837,40 +1163,11 @@ function App() {
         paddingBottom: "env(safe-area-inset-bottom)",
       }}
     >
-      {/* 顶部：标题 + 新建 */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: 14,
-          paddingTop: 10,
-          paddingBottom: 8,
-        }}
-      >
-        <Text style={{ flex: 1, fontSize: 17, fontWeight: "700", color: token("foreground") }}>
-          rpi-bot
-        </Text>
-        <View
-          onPress={newChat}
-          role="button"
-          accessibilityLabel="新对话"
-          style={{ width: 30, height: 30, alignItems: "center", justifyContent: "center" }}
-        >
-          <Glyph name="plus" size={18} tint={token("foreground")} />
-        </View>
-        <View
-          onPress={() => groupEditor.set(null)}
-          role="button"
-          accessibilityLabel="新建群"
-          style={{
-            width: 30,
-            height: 30,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Glyph name="brain" size={17} tint={token("foreground")} />
-        </View>
+      {/* 顶部导航：新对话 / 新建群 / 管理项目 */}
+      <View style={{ paddingHorizontal: 10, paddingTop: 10, paddingBottom: 4, gap: 1 }}>
+        <NavRow glyph="plus" label="新对话" onPress={newChat} />
+        <NavRow glyph="users" label="新建群" onPress={() => groupEditor.set(null)} />
+        <NavRow glyph="folder" label="管理项目" onPress={() => projectSheet.set(true)} />
       </View>
 
       {/* 搜索 */}
@@ -886,11 +1183,11 @@ function App() {
             backgroundColor: token("muted"),
           }}
         >
-          <Glyph name="globe" size={13} tint={token("muted-foreground")} />
+          <Glyph name="search" size={13} tint={token("muted-foreground")} />
           <Input
             value={query()}
             onChange={({ value }) => query.set(value)}
-            placeholder="搜索"
+            placeholder="搜索 Bot、群"
             style={{
               flex: 1,
               fontSize: 13.5,
@@ -931,39 +1228,127 @@ function App() {
       </View>
 
       <Scroll style={{ flex: 1 }} contentClass="px-2 pb-2">
-        <View>
-          <Each of={groups()} key={(g) => "g" + g.id}>
-            {(item) => {
-              const g = item();
+        {/* Bots：群在前、Bot 在后，超过几行折叠成「显示全部 N」 */}
+        <SectionHeader label="Bots" />
+        <Each of={visibleBuddies()} key={(b) => b.kind + b.id}>
+          {(item) => {
+            const row = item();
+            if (row.kind === "group") {
+              const g = row.group;
+              const members = g.botIds
+                .map((id) => botOf(id))
+                .filter((m): m is BotProfile => Boolean(m));
               return (
-                <BotRow
+                <BuddyRow
+                  kind="group"
+                  colors={members.map((m) => m.color)}
                   name={g.name}
-                  subtitle={g.botIds.map((id) => botOf(id)?.name ?? id).join("、")}
-                  color={g.color}
+                  subtitle={members.map((m) => m.name).join("、") || "还没有成员"}
+                  meta={metaOf(g.id)}
+                  badge={pendingFor(g.botIds)}
                   selected={g.id === currentGroup()}
                   onPress={() => switchGroup(g.id)}
                   onEdit={() => groupEditor.set(g)}
                 />
               );
+            }
+            const b = row.bot;
+            return (
+              <BuddyRow
+                kind="bot"
+                colors={[b.color]}
+                name={b.name}
+                subtitle={b.subtitle}
+                meta={metaOf(b.id)}
+                badge={pendingFor([b.id])}
+                selected={!inGroup() && b.id === currentBot()}
+                onPress={() => switchBot(b.id)}
+              />
+            );
+          }}
+        </Each>
+        <If when={showAllRow()}>
+          <View
+            onPress={() => buddiesExpanded.set(!buddiesExpanded())}
+            role="button"
+            accessibilityLabel={
+              buddiesExpanded() ? "收起 Bots" : "显示全部 " + buddyList().length + " 个"
+            }
+            style={{ alignItems: "center", paddingVertical: 9 }}
+          >
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
+              {buddiesExpanded() ? "收起" : "显示全部 " + buddyList().length}
+            </Text>
+          </View>
+        </If>
+
+        {/* Projects：项目分组。当前项目展开，下面挂这个项目里聊过的会话 */}
+        <SectionHeader label="项目" />
+        <If when={projectError() !== ""}>
+          <Text
+            style={{
+              fontSize: 12,
+              color: token("destructive"),
+              paddingHorizontal: 10,
+              paddingBottom: 6,
             }}
-          </Each>
-          <Each of={filteredBots()} key={(b) => "b" + b.id}>
-            {(item) => {
-              const b = item();
-              return (
-                <BotRow
-                  name={b.name}
-                  subtitle={
-                    b.id === currentBot() && pendingCount() > 0 ? "等你处理" : b.subtitle
+          >
+            {projectError()}
+          </Text>
+        </If>
+        <Each of={projectList()} key={(p) => p.id}>
+          {(item) => {
+            const p = item();
+            const current = p.id === (project()?.id ?? "");
+            const sessions = sessionsOf(p.id);
+            return (
+              <View>
+                <ProjectHeader
+                  name={p.name}
+                  current={current}
+                  open={current && projectOpen()}
+                  count={sessions.length}
+                  onPress={() =>
+                    current ? projectOpen.set(!projectOpen()) : openProject(p.id)
                   }
-                  color={b.color}
-                  selected={!inGroup() && b.id === currentBot()}
-                  onPress={() => switchBot(b.id)}
                 />
-              );
-            }}
-          </Each>
-        </View>
+                <If when={current && projectOpen()}>
+                  <If
+                    when={sessions.length > 0}
+                    else={
+                      <Text
+                        style={{
+                          fontSize: 12.5,
+                          color: token("muted-foreground"),
+                          paddingHorizontal: 11,
+                          paddingVertical: 8,
+                        }}
+                      >
+                        还没有会话
+                      </Text>
+                    }
+                  >
+                    <Each of={sessions} key={(s) => s.key}>
+                      {(s) => (
+                        <SessionCard
+                          title={s().title}
+                          preview={s().preview}
+                          time={ago(s().at)}
+                          active={s().chatId === (currentGroup() || currentBot())}
+                          onPress={() =>
+                            s().kind === "group"
+                              ? switchGroup(s().chatId)
+                              : switchBot(s().chatId)
+                          }
+                        />
+                      )}
+                    </Each>
+                  </If>
+                </If>
+              </View>
+            );
+          }}
+        </Each>
       </Scroll>
 
       {/* 底部设置 */}
@@ -1074,6 +1459,20 @@ function App() {
       {/* 窄屏任务进度 */}
       <If when={!wide() && tasks().length > 0}>
         <TaskPanel tasks={tasks()} compact grouped={inGroup()} />
+      </If>
+
+      {/* 后台命令（窄屏和宽屏都显示） */}
+      <If when={backgrounds().length > 0}>
+        <BackgroundPanel
+          jobs={backgrounds()}
+          onStop={(id) => {
+            try {
+              Bridge.stopBackground(id);
+            } catch (e) {
+              console.warn("[background]", e);
+            }
+          }}
+        />
       </If>
 
       {/* 消息区 */}
@@ -1287,6 +1686,17 @@ function App() {
             botList.set(Bots.list());
             currentBot.set(Bridge.currentBot());
           }}
+        />
+      </If>
+
+      <If when={projectSheet()}>
+        <ProjectsSheet
+          projects={projectList()}
+          currentId={project()?.id ?? ""}
+          onOpen={switchProject}
+          onAdd={addProject}
+          onRemove={removeProject}
+          onClose={() => projectSheet.set(false)}
         />
       </If>
 

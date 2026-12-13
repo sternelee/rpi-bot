@@ -444,6 +444,20 @@ pub(crate) fn push_tasks(session_id: &str, list: &[crate::tasks::TaskItem]) {
     });
 }
 
+/// 把后台命令列表推给 UI。`detail` 是 JSON 数组。
+pub(crate) fn push_background(session_id: &str, list: &[crate::background::BackgroundJob]) {
+    let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());
+    let _ = channel().send(UiDelta {
+        kind: "background".into(),
+        session_id: session_id.into(),
+        text: String::new(),
+        call_id: String::new(),
+        is_error: false,
+        detail: json,
+        speaker: String::new(),
+    });
+}
+
 /// 把整张文件改动列表推给 UI。`detail` 是 JSON 数组。
 pub(crate) fn push_changes(session_id: &str, list: &[crate::changes::FileChange]) {
     let json = serde_json::to_string(list).unwrap_or_else(|_| "[]".into());

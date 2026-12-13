@@ -14,6 +14,7 @@ use nsh_core::prelude::*;
 
 pub mod a2ui;
 pub mod approval;
+pub mod background;
 pub mod bots;
 pub mod bridge;
 pub mod changes;
@@ -22,13 +23,17 @@ pub mod groups;
 pub mod mcp;
 pub mod memory;
 pub mod models;
+pub mod permissions;
+pub mod projects;
 pub mod router;
 pub mod runtime;
+pub mod sessions;
 pub mod tasks;
 
 use approval::PendingApproval;
 use groups::Group;
 use mcp::{McpConfig, McpServerInfo};
+use projects::Project;
 use changes::FileChange;
 use memory::MemoryItem;
 use models::ModelOption;
@@ -52,7 +57,10 @@ fn native(registry: &mut Registry) {
         .module::<Models>()
         .module::<Changes>()
         .module::<Memories>()
-        .module::<A2ui>();
+        .module::<A2ui>()
+        .module::<Projects>()
+        .module::<Permissions>()
+        .module::<Sessions>();
 }
 
 /// The agent bridge: 发消息、插话、中断、拉流式增量。
@@ -86,6 +94,17 @@ impl Bridge {
     /// 当前会话 id（等于当前 Bot id）。
     pub fn session_id() -> String {
         runtime::session_id()
+    }
+
+    /// 当前的会话键：`<项目 id>/<群或 Bot id>`。界面用同一个格式给事件路由、
+    /// 读写任务和文件改动。
+    pub fn session_key() -> String {
+        runtime::current_session_key()
+    }
+
+    /// 当前项目的 id。
+    pub fn project_id() -> String {
+        runtime::project_id()
     }
 
     /// 当前模型名，给 UI 显示。
@@ -136,6 +155,16 @@ impl Bridge {
     /// 开新对话：丢掉这个 Bot（或全部）的 harness，下次用会建新会话。
     pub fn new_session(bot_id: String) -> Result<(), String> {
         runtime::reset_session(&bot_id)
+    }
+
+    /// 当前会话的后台命令列表。
+    pub fn background_jobs() -> Vec<crate::background::BackgroundJob> {
+        crate::background::list(&runtime::current_session_key())
+    }
+
+    /// 停一个后台命令。
+    pub fn stop_background(job_id: String) -> Result<(), String> {
+        crate::background::stop(&runtime::current_session_key(), &job_id)
     }
 }
 
@@ -208,6 +237,11 @@ impl Approvals {
     /// 批准一条。批准后会自动让那个 Bot 接着跑。
     pub async fn approve(id: String) -> Result<(), String> {
         runtime::approve_and_resume(id).await
+    }
+
+    /// 「本轮允许」：批准这条，本轮内同类型工具不再逐条询问。
+    pub async fn approve_round(id: String) -> Result<(), String> {
+        runtime::approve_round_and_resume(id).await
     }
 
     /// 拒绝一条。
@@ -384,6 +418,101 @@ impl Mcp {
     /// 某个 server 的配置详情，给编辑弹层回填。找不到返回 null。
     pub fn config(name: String) -> Option<McpConfig> {
         mcp::config_of(&name)
+    }
+}
+
+/// 项目：一个目录，Bot 在里面干活。选了哪个项目，工作目录、沙箱和会话都跟着它。
+#[module]
+pub struct Projects;
+
+/// 权限规则：allow / deny，决定哪些调用放行、哪些拦下问用户、哪些直接拒。
+#[module]
+pub struct Permissions;
+
+#[module]
+impl Permissions {
+    /// 全部规则。
+    pub fn list() -> crate::permissions::Rules {
+        crate::permissions::list()
+    }
+
+    /// 加一条规则。`effect` 是 `allow` 或 `deny`。
+    pub fn grant(rule: String, effect: String) -> Result<(), String> {
+        crate::permissions::grant(&rule, &effect)
+    }
+
+    /// 撤一条规则。
+    pub fn revoke(rule: String) {
+        crate::permissions::revoke(&rule)
+    }
+}
+
+/// 会话持久化：SQLite 存 UI 消息，重启后能翻旧对话。
+#[module]
+pub struct Sessions;
+
+#[module]
+impl Sessions {
+    /// 某个会话键的全部消息。
+    pub fn messages(owner: String) -> Vec<crate::sessions::StoredMessage> {
+        crate::sessions::messages(&owner)
+    }
+
+    /// 覆盖写某个会话键的全部消息。
+    pub fn save(owner: String, messages: Vec<crate::sessions::StoredMessage>) -> Result<(), String> {
+        crate::sessions::replace_all(&owner, &messages)
+    }
+
+    /// 全部会话概要，按最近更新排。
+    pub fn list() -> Vec<crate::sessions::SessionSummary> {
+        crate::sessions::list()
+    }
+
+    /// 删掉某个会话键的全部消息。
+    pub fn clear(owner: String) -> Result<(), String> {
+        crate::sessions::clear(&owner)
+    }
+}
+
+#[module]
+impl Projects {
+    /// 全部项目，最近打开的在前。
+    pub fn list() -> Vec<Project> {
+        projects::list()
+    }
+
+    /// 当前项目。
+    pub fn current() -> Option<Project> {
+        projects::current()
+    }
+
+    /// 加一个项目（目录）。同一个目录不会重复加。
+    pub fn add(name: String, path: String) -> Result<Project, String> {
+        projects::add(name, path, false)
+    }
+
+    /// 加一个项目并切过去。
+    pub fn open_path(name: String, path: String) -> Result<Project, String> {
+        let project = projects::add(name, path, true)?;
+        runtime::on_project_switched();
+        Ok(project)
+    }
+
+    /// 切到一个项目。返回切换后的项目。
+    pub fn open(id: String) -> Result<Project, String> {
+        let project = projects::open(id)?;
+        runtime::on_project_switched();
+        Ok(project)
+    }
+
+    /// 改项目名。
+    pub fn rename(id: String, name: String) -> Result<Project, String> {
+        projects::rename(id, name)
+    }
+
+    /// 移除一个项目。当前项目和最后一个项目不能移除。
+    pub fn remove(id: String) -> Result<(), String> {
+        projects::remove(id)
     }
 }
 

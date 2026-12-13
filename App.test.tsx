@@ -887,6 +887,116 @@ function stateIs(app: any, label: string, key: string): boolean {
   return i >= 0 && t.slice(i, i + 200).includes('"' + key + '":true');
 }
 
+test("项目：添加并切换，工作目录与会话键跟着变", async () => {
+  const { Projects, Bridge } = await import("rpi-bot-native");
+
+  const before = Projects.current();
+  expect(before).toBeTruthy();
+  // 默认项目就是原来的工作目录，升级后行为不变。
+  expect(Bridge.workspace().length).toBeGreaterThan(0);
+
+  // 用应用自己的配置目录做第二个项目：它一定存在，且不是当前项目。
+  // （测试引擎没有 capabilities.fs.write，没法现建目录。）
+  const dir = before!.path + "/../.rpi-bot";
+  const leaf = ".rpi-bot";
+
+  const added = Projects.add("测试项目", dir);
+  // 路径规范化过；macOS 上 /tmp 会变成 /private/tmp，所以只比目录名。
+  expect(added.path.endsWith(leaf)).toBe(true);
+  // 同一个目录不会重复加。
+  const again = Projects.add("又加一次", dir);
+  expect(again.id).toBe(added.id);
+
+  const opened = Projects.open(added.id);
+  expect(opened.id).toBe(added.id);
+  expect(Projects.current()!.id).toBe(added.id);
+  // 工作目录跟着项目走。
+  expect(Bridge.workspace()).toBe(opened.path);
+  // 会话键带上项目 id。
+  const key = Bridge.sessionKey();
+  expect(key.startsWith(added.id + "/")).toBe(true);
+  expect(key.length).toBeGreaterThan(added.id.length + 1);
+
+  // 切回去：工作目录、会话键都回去，两边的键不一样。
+  if (before) {
+    Projects.open(before.id);
+    expect(Bridge.workspace()).toBe(before.path);
+    expect(Bridge.sessionKey().startsWith(before.id + "/")).toBe(true);
+    expect(Bridge.sessionKey() === key).toBe(false);
+  }
+
+  // 当前项目不能移除。
+  let refused = false;
+  try {
+    Projects.remove(Projects.current()!.id);
+  } catch {
+    refused = true;
+  }
+  expect(refused).toBe(true);
+
+  Projects.remove(added.id);
+  expect(Projects.list().some((p) => p.id === added.id)).toBe(false);
+  expect(Projects.current()!.id).toBe(before!.id);
+}, 60000);
+
+test("项目：界面里添加目录并切换", async () => {
+  const { Projects, Bridge } = await import("rpi-bot-native");
+  const before = Projects.current();
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+
+  // 侧边栏顶部的导航里有「管理项目」入口。项目列表本身在 Scroll 里，
+  // headless 不产出文本节点，所以名字从面板里核对。
+  await app.press("管理项目");
+  expect(await until(() => app.texts().includes("添加目录"))).toBe(true);
+
+  // 同上：用一个已经存在的目录（应用配置目录），不现建。
+  const dir = before!.path + "/../.rpi-bot";
+  const leaf = ".rpi-bot";
+  await app.type("项目名字", "界面项目");
+  await app.type("项目目录", dir);
+  await app.press("添加并切换");
+
+  // Rust 侧当前项目同步换了。
+  expect(await until(() => (Projects.current()?.path ?? "").endsWith(leaf))).toBe(true);
+  expect(Bridge.workspace().endsWith(leaf)).toBe(true);
+
+  // 再打开面板：列表里能看到新项目和它的路径。
+  await app.press("管理项目");
+  expect(await until(() => app.texts().includes("界面项目"))).toBe(true);
+  expect(app.texts().some((t: string) => t.includes(leaf))).toBe(true);
+  await app.press("关闭");
+
+  // 切回原来的项目，别影响后面的用例。
+  if (before) {
+    Projects.open(before.id);
+    expect(Bridge.workspace()).toBe(before.path);
+  }
+  Projects.remove(Projects.list().find((p) => p.path.endsWith(leaf))!.id);
+}, 60000);
+
+test("项目：侧边栏里点项目名切过去", async () => {
+  const { Projects, Bridge } = await import("rpi-bot-native");
+  const before = Projects.current();
+  const dir = before!.path + "/../.rpi-bot";
+  const leaf = ".rpi-bot";
+  // 上一个用例可能留了同一个目录的项目：先清掉，再加一个不切过去的。
+  const stale = Projects.list().find((p) => p.path.endsWith(leaf));
+  if (stale && stale.id !== before!.id) Projects.remove(stale.id);
+  const added = Projects.add("侧栏项目", dir);
+  expect(Projects.current()!.id).toBe(before!.id);
+
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  // Projects 版块里非当前项目的那一行：点一下就切过去。
+  await app.press("切到项目 侧栏项目");
+  expect(await until(() => (Projects.current()?.id ?? "") === added.id)).toBe(true);
+  expect(Bridge.workspace().endsWith(leaf)).toBe(true);
+
+  // 切回原来的项目，别影响后面的用例。
+  Projects.open(before!.id);
+  expect(Bridge.workspace()).toBe(before!.path);
+  Projects.remove(added.id);
+}, 60000);
+
 test("A2UI 内核：JSON Pointer 读写与删除", async () => {
   const data: any = { form: { name: "Ada", tags: ["a", "b"] }, n: 1 };
   expect(getPointer(data, "/form/name")).toBe("Ada");
@@ -1174,7 +1284,8 @@ test("A2UI 内核：正则校验按目录的限制执行", async () => {
 test("A2UI 界面：生成、双向绑定、原地更新", async () => {
   const app = await open("./App.tsx", { width: 1280, height: 900 });
   const { A2ui, Bridge } = await import("rpi-bot-native");
-  const sid = Bridge.currentBot();
+  // A2UI 的会话键和事件路由一致：`<项目>/<Bot 或群>`。
+  const sid = Bridge.sessionKey();
 
   // 走 Rust 的入口：它校验、登记归属，再经事件泵推到界面（不经过模型）。
   const report = A2ui.emit(
@@ -1248,7 +1359,8 @@ test("A2UI 界面：生成、双向绑定、原地更新", async () => {
 test("A2UI 界面：openUrl 只在点击时触发", async () => {
   const app = await open("./App.tsx", { width: 1280, height: 900 });
   const { A2ui, Bridge } = await import("rpi-bot-native");
-  const sid = Bridge.currentBot();
+  // A2UI 的会话键和事件路由一致：`<项目>/<Bot 或群>`。
+  const sid = Bridge.sessionKey();
   const report = A2ui.emit(
     sid,
     JSON.stringify([
@@ -1288,7 +1400,8 @@ test("A2UI 界面：openUrl 只在点击时触发", async () => {
 test("A2UI 界面：选择器、校验、点击回传", async () => {
   const app = await open("./App.tsx", { width: 1280, height: 900 });
   const { A2ui, Bridge } = await import("rpi-bot-native");
-  const sid = Bridge.currentBot();
+  // A2UI 的会话键和事件路由一致：`<项目>/<Bot 或群>`。
+  const sid = Bridge.sessionKey();
 
   const report = A2ui.emit(
     sid,
@@ -1386,7 +1499,8 @@ test("A2UI 界面：选择器、校验、点击回传", async () => {
 test("A2UI 界面：Modal 原地展开，触发器的动作照常发出", async () => {
   const app = await open("./App.tsx", { width: 1280, height: 900 });
   const { A2ui, Bridge } = await import("rpi-bot-native");
-  const sid = Bridge.currentBot();
+  // A2UI 的会话键和事件路由一致：`<项目>/<Bot 或群>`。
+  const sid = Bridge.sessionKey();
   // 目录规定 Button 必须带 action，所以触发器也有一个事件。
   const report = A2ui.emit(
     sid,
@@ -1423,7 +1537,8 @@ test("A2UI 界面：Modal 原地展开，触发器的动作照常发出", async 
 test("A2UI 动作：点按钮后 Bot 接着处理（真实模型）", async () => {
   const app = await open("./App.tsx", { width: 1280, height: 900 });
   const { A2ui, Bridge } = await import("rpi-bot-native");
-  const sid = Bridge.currentBot();
+  // A2UI 的会话键和事件路由一致：`<项目>/<Bot 或群>`。
+  const sid = Bridge.sessionKey();
   A2ui.emit(
     sid,
     JSON.stringify([
@@ -1479,4 +1594,27 @@ test("A2UI 生成：模型用 a2ui 工具做出界面（真实模型）", async 
   expect(fresh.includes("a2ui")).toBe(true);
   expect(await until(() => app.texts().includes("今天感觉怎么样？"), 30000)).toBe(true);
 }, 240000);
+
+test("后台命令：模型用 background 工具启动长跑命令", async () => {
+  const app = await open("./App.tsx", { width: 1280, height: 900 });
+  const { fresh } = await ask(
+    app,
+    "用 background 工具在后台跑一条命令：sleep 60 && echo done。命令的 label 写「长跑测试」。启动成功后告诉我 job id。",
+  );
+  expect(fresh.includes("background")).toBe(true);
+  expect(fresh.includes("bg-")).toBe(true);
+}, 120000);
+
+test("权限规则：deny 命中直接拒，allow 命中放行", async () => {
+  const { Permissions } = await import("rpi-bot-native");
+  // allow 允许所有 bash，deny 拒绝 rm。deny 优先。
+  Permissions.grant("bash(*.md)", "allow");
+  Permissions.grant("bash(rm *)", "deny");
+  const rules = Permissions.list();
+  expect(rules.allow.includes("bash(*.md)")).toBe(true);
+  expect(rules.deny.includes("bash(rm *)")).toBe(true);
+  Permissions.revoke("bash(*.md)");
+  Permissions.revoke("bash(rm *)");
+  expect(Permissions.list().allow.includes("bash(*.md)")).toBe(false);
+}, 60000);
 

@@ -151,23 +151,56 @@ fn inner() -> &'static Inner {
     })
 }
 
-/// 会话落盘目录。移动端会换成 App Sandbox 路径。
+/// 会话落盘目录：按项目分开（`<临时目录>/rpi-bot-sessions/<项目 id>`）。
+///
+/// 切项目不会把对话混在一起。放在临时目录是原来的位置：换成 `~/.rpi-bot` 之后
+/// harness 的 staged 发布在这个环境下会失败（整轮报「could not append assistant
+/// frame chunk」），所以保持不动；重启后会话本来就不保留，harness 缓存在内存里，
+/// 同一次运行内切回来还能接着聊。
+///
+/// 移动端会换成 App Sandbox 路径。
 fn sessions_root() -> PathBuf {
-    std::env::temp_dir().join("rpi-bot-sessions")
+    std::env::temp_dir()
+        .join("rpi-bot-sessions")
+        .join(project_id())
 }
 
-/// Bot 读写文件、跑命令的工作目录。
+/// Bot 读写文件、跑命令的工作目录：当前项目（`crate::projects`）。
 ///
-/// 默认是 `~/rpi-bot-workspace`，可用环境变量 `RPI_BOT_WORKSPACE` 覆盖。
-/// 工具只能在这个目录里操作，避免模型碰到用户的其他文件。
+/// 工具只能在这个目录里操作。沙箱的可写根、审批的 workspace 围栏也都跟着它，
+/// 所以选了哪个项目，Bot 就只在哪个目录里干活。
 pub fn workspace_root() -> PathBuf {
-    if let Ok(p) = std::env::var("RPI_BOT_WORKSPACE") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
+    crate::projects::current_root()
+}
+
+/// 当前项目的 id。会话键、harness 缓存、会话目录都按它隔离。
+pub fn project_id() -> String {
+    crate::projects::current_id()
+}
+
+/// 会话键：`<项目 id>/<Bot 或群 id>`。
+///
+/// 界面用同一个格式（`App.tsx` 的 `sessionKey`），事件按它路由；工具侧的任务、
+/// 文件改动也挂在这里，切项目不会串。
+pub fn session_key(id: &str) -> String {
+    format!("{}/{}", project_id(), id)
+}
+
+/// 当前选中会话的键（群里是群，私聊是 Bot）。
+pub fn current_session_key() -> String {
+    let group = current_group();
+    if group.is_empty() {
+        session_key(&current_bot())
+    } else {
+        session_key(&group)
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("rpi-bot-workspace")
+}
+
+/// 切项目之后：旧项目的待审批和群聊断点都不再适用。
+/// harness 是按项目缓存的，不用清——切回来还是原来那段对话。
+pub fn on_project_switched() {
+    approval::reset_approved();
+    let _ = take_checkpoint();
 }
 
 /// 工具调用前的审批拦截器。
@@ -185,6 +218,34 @@ fn make_guard(bot_id: String, bot_name: String) -> rpi_agent::hooks::BeforeToolC
             // 写文件前先快照，after_tool_call 里对比出 diff。
             changes::snapshot_before(&call_id, &tool, &args);
 
+            // Plan 模式在代码层面拦截写操作，不依赖模型听话。
+            if current_mode() == "plan"
+                && matches!(tool.as_str(), "write" | "edit" | "bash" | "background")
+            {
+                return Some(rpi_agent::types::BeforeToolCallResult {
+                    block: true,
+                    reason: Some(
+                        "当前是「只规划」模式：不会改文件或跑命令。请给出分析或计划，等用户切换到执行模式后再动手。".to_string(),
+                    ),
+                    terminate: false,
+                    args: None,
+                });
+            }
+
+            // 权限规则：deny 命中直接拒，allow 命中放行，都没命中才走危险级别判定。
+            match crate::permissions::check(&tool, &args) {
+                crate::permissions::Verdict::Allow => return None,
+                crate::permissions::Verdict::Deny => {
+                    return Some(rpi_agent::types::BeforeToolCallResult {
+                        block: true,
+                        reason: Some("这条调用被权限规则拒绝（deny 规则命中）。请告诉用户，不要自己重试。".to_string()),
+                        terminate: false,
+                        args: None,
+                    });
+                }
+                crate::permissions::Verdict::Ask => {}
+            }
+
             let Some((level, reason)) = approval::classify(&tool, &args) else {
                 return None; // 安全调用，直接放行
             };
@@ -195,8 +256,7 @@ fn make_guard(bot_id: String, bot_name: String) -> rpi_agent::hooks::BeforeToolC
             let item = approval::enqueue(&bot, &name, &tool, &args, level, reason);
             // 事件挂在「当前会话」上：群里是群 id，私聊是 bot id。
             // UI 靠 session_id 决定把卡片放进哪个对话。
-            let session = current_group();
-            let session = if session.is_empty() { bot.clone() } else { session };
+            let session = current_session_key();
             bridge::push(bridge::UiDelta::approval(
                 &session,
                 &item.id,
@@ -227,8 +287,7 @@ fn make_after(bot_id: String) -> rpi_agent::hooks::AfterToolCall {
         let call_id = ctx.tool_call.id.clone();
         let bot = bot_id.clone();
         Box::pin(async move {
-            let session = current_group();
-            let session = if session.is_empty() { bot.clone() } else { session };
+            let session = current_session_key();
             if let Some(change) = changes::record_after(&call_id, &tool, &session, &bot) {
                 bridge::push_changes(&session, &changes::list(&session));
                 let _ = change; // 列表里已经有了
@@ -303,6 +362,7 @@ fn compose_system_prompt(role: &str, workspace: &PathBuf) -> String {
 async fn build_tools(
     workspace: &PathBuf,
     session_id: &str,
+    memory_session: &str,
     bot_id: &str,
     bot_name: &str,
     member_bot_ids: &[String],
@@ -328,9 +388,9 @@ async fn build_tools(
         ))),
     ];
 
-    // 记忆：模型可以记和查。
+    // 记忆：模型可以记和查。「项目层」一直按群记，键不跟着项目变，旧记忆才不会丢。
     tools.push(HarnessTool::new(Arc::new(crate::memory::MemoryTool::new(
-        session_id.to_string(),
+        memory_session.to_string(),
         bot_id.to_string(),
         member_bot_ids.to_vec(),
     ))));
@@ -340,6 +400,12 @@ async fn build_tools(
         session_id.to_string(),
         bot_id.to_string(),
         bot_name.to_string(),
+    ))));
+
+    // 后台命令：长跑命令放后台，用户在界面里看进度、能停。
+    tools.push(HarnessTool::new(Arc::new(crate::background::BackgroundTool::new(
+        session_id.to_string(),
+        workspace.clone(),
     ))));
 
     // MCP 工具：连不上就跳过，不影响内置工具。
@@ -513,8 +579,10 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
         } else {
             groups::find(&group_id).map(|g| g.bot_ids).unwrap_or_default()
         };
-        // 工具归属的会话：群里是群 id，私聊是 bot id。
-        let tool_session = if group_id.is_empty() {
+        // 工具归属的会话：`<项目>/<群或 Bot>`，任务和文件改动都挂在这里。
+        let tool_session = session_key(if group_id.is_empty() { &bot_id } else { &group_id });
+        // 记忆的项目层还是按群记（键不带项目），旧记忆不会因此失效。
+        let memory_session = if group_id.is_empty() {
             bot_id.clone()
         } else {
             group_id.clone()
@@ -523,6 +591,7 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
         let tools = build_tools(
             &workspace,
             &tool_session,
+            &memory_session,
             &bot_id,
             &bot.name,
             &member_ids,
@@ -542,7 +611,7 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
                 let mut prompt = compose_system_prompt(&system_prompt, &workspace);
                 // 注入这个会话能看到的记忆。
                 let mem = crate::memory::visible(
-                    if group_id.is_empty() { "" } else { &group_id },
+                    if group_id.is_empty() { "" } else { &memory_session },
                     &bot_id,
                     &member_ids,
                 );
@@ -562,12 +631,17 @@ fn build_harness(bot: &bots::BotProfile) -> Result<Arc<AgentHarness>, String> {
     })
 }
 
+/// harness 缓存的键：项目 + Bot。切项目拿到的是另一套会话，切回来还是原来那个。
+fn harness_key(bot_id: &str) -> String {
+    format!("{}/{}", project_id(), bot_id)
+}
+
 /// 取当前 Bot 的 harness，没有就建。
 fn harness_for_current() -> Result<Arc<AgentHarness>, String> {
     let inner = inner();
     let bot_id = inner.current.lock().unwrap().clone();
 
-    if let Some(h) = inner.harnesses.lock().unwrap().get(&bot_id) {
+    if let Some(h) = inner.harnesses.lock().unwrap().get(&harness_key(&bot_id)) {
         return Ok(h.clone());
     }
 
@@ -579,7 +653,7 @@ fn harness_for_current() -> Result<Arc<AgentHarness>, String> {
         .harnesses
         .lock()
         .unwrap()
-        .insert(bot.id.clone(), built.clone());
+        .insert(harness_key(&bot.id), built.clone());
     Ok(built)
 }
 
@@ -633,23 +707,20 @@ pub fn reset_session(bot_id: &str) -> Result<(), String> {
     if bot_id.is_empty() {
         map.clear();
     } else {
-        map.remove(bot_id);
+        map.remove(&harness_key(bot_id));
     }
     Ok(())
 }
 
 fn harness_for_bot(bot_id: &str) -> Result<Arc<AgentHarness>, String> {
     let inner = inner();
-    if let Some(h) = inner.harnesses.lock().unwrap().get(bot_id) {
+    let key = harness_key(bot_id);
+    if let Some(h) = inner.harnesses.lock().unwrap().get(&key) {
         return Ok(h.clone());
     }
     let bot = bots::find(bot_id).ok_or_else(|| format!("没有这个 Bot：{bot_id}"))?;
     let built = build_harness(&bot)?;
-    inner
-        .harnesses
-        .lock()
-        .unwrap()
-        .insert(bot.id.clone(), built.clone());
+    inner.harnesses.lock().unwrap().insert(key, built.clone());
     Ok(built)
 }
 
@@ -657,7 +728,7 @@ fn harness_for_bot(bot_id: &str) -> Result<Arc<AgentHarness>, String> {
 pub async fn send_prompt(text: String) -> Result<String, String> {
     let harness = harness_for_current()?;
     let inner = inner();
-    let session_id = current_bot();
+    let session_id = current_session_key();
 
     remember_prompt(&session_id, &text);
 
@@ -696,13 +767,14 @@ pub async fn send_group_prompt(text: String) -> Result<String, String> {
 
     let inner = inner();
     let rx = inner.emitter.subscribe();
-    let sid = group_id.clone();
+    let sid = session_key(&group_id);
+    let done_key = sid.clone();
     inner.runtime.handle().spawn(async move {
         bridge::spawn_pump(rx, sid);
     });
 
     let result = run_group_round(&group, &text, group.bot_ids.clone(), String::new()).await;
-    bridge::ensure_turn_done(&group_id);
+    bridge::ensure_turn_done(&done_key);
     result
 }
 
@@ -716,6 +788,8 @@ async fn run_group_round(
     transcript: String,
 ) -> Result<String, String> {
     let group_id = group.id.clone();
+    // 事件、任务、改动都挂在 `<项目>/<群>` 上，界面按它路由。
+    let gsession = session_key(&group_id);
     let mut transcript = transcript;
     let mut last_run = String::new();
     let pending_before = approval::list_pending().len();
@@ -726,8 +800,8 @@ async fn run_group_round(
             continue;
         };
 
-        bridge::push(bridge::UiDelta::speaker(&group_id, &bot.id, &bot.name, bot.color));
-        remember_prompt(&bot.id, text);
+        bridge::push(bridge::UiDelta::speaker(&gsession, &bot.id, &bot.name, bot.color));
+        remember_prompt(&session_key(&bot.id), text);
 
         // 第一个发言的人（且没有前面的 transcript）给群成员介绍；
         // 否则带上前面说过的话。
@@ -754,7 +828,7 @@ async fn run_group_round(
         let harness = match harness_for_bot(&bot.id) {
             Ok(h) => h,
             Err(e) => {
-                bridge::push(bridge::UiDelta::error(&group_id, format!("{}：{e}", bot.name)));
+                bridge::push(bridge::UiDelta::error(&gsession, format!("{}：{e}", bot.name)));
                 continue;
             }
         };
@@ -769,7 +843,7 @@ async fn run_group_round(
                 ));
             }
             Err(e) => {
-                bridge::push(bridge::UiDelta::error(&group_id, format!("{}：{e}", bot.name)));
+                bridge::push(bridge::UiDelta::error(&gsession, format!("{}：{e}", bot.name)));
             }
         }
 
@@ -779,7 +853,7 @@ async fn run_group_round(
             if rest.is_empty() {
                 // 它是最后一个，没有「剩下的」要跑，不用存断点。
                 bridge::push(bridge::UiDelta::error(
-                    &group_id,
+                    &gsession,
                     format!("{} 的操作在等确认。批准后它会接着做完。", bot.name),
                 ));
             } else {
@@ -796,7 +870,7 @@ async fn run_group_round(
                     .collect::<Vec<_>>()
                     .join("、");
                 bridge::push(bridge::UiDelta::error(
-                    &group_id,
+                    &gsession,
                     format!(
                         "{} 的操作在等确认，这一轮停在这里。批准后会自动接着让 {} 发言。",
                         bot.name, names
@@ -823,13 +897,13 @@ async fn resume_one_bot_in_group(
     let harness = harness_for_bot(&bot.id)?;
 
     bridge::push(bridge::UiDelta::speaker(
-        &cp.group_id,
+        &session_key(&cp.group_id),
         &bot.id,
         &bot.name,
         bot.color,
     ));
 
-    let original = recall_prompt(&bot.id).unwrap_or_default();
+    let original = recall_prompt(&session_key(&bot.id)).unwrap_or_default();
     let resume = format!(
         "用户已经批准你执行这条命令（{reason}）：\n\n{detail}\n\n\
          现在直接重新调用同一个工具执行它，不要再说「在等确认」。\n\
@@ -872,7 +946,7 @@ async fn resume_group_round(
     }
 
     bridge::push(bridge::UiDelta::error(
-        &cp.group_id,
+        &session_key(&cp.group_id),
         format!(
             "确认完成，继续让 {} 发言。",
             cp.remaining
@@ -884,7 +958,7 @@ async fn resume_group_round(
     ));
 
     run_group_round(&group, &cp.text, cp.remaining, transcript).await?;
-    bridge::ensure_turn_done(&cp.group_id);
+    bridge::ensure_turn_done(&session_key(&cp.group_id));
     Ok(())
 }
 
@@ -935,7 +1009,7 @@ pub async fn approve_and_resume(id: String) -> Result<(), String> {
     if let Some(cp) = take_checkpoint() {
         if cp.group_id == current_group() {
             let rx = inner().emitter.subscribe();
-            let sid = cp.group_id.clone();
+            let sid = session_key(&cp.group_id);
             inner().runtime.handle().spawn(async move {
                 bridge::spawn_pump(rx, sid);
             });
@@ -948,7 +1022,7 @@ pub async fn approve_and_resume(id: String) -> Result<(), String> {
     let harness = harness_for_bot(&item.bot_id)?;
 
     // 原始指令：模型需要它才知道该接着做什么。
-    let original = recall_prompt(&item.bot_id).unwrap_or_default();
+    let original = recall_prompt(&session_key(&item.bot_id)).unwrap_or_default();
 
     let resume = format!(
         "用户已经批准你执行这条命令（{}）：\n\n{}\n\n\
@@ -964,8 +1038,7 @@ pub async fn approve_and_resume(id: String) -> Result<(), String> {
     };
 
     // 事件要挂回原来的会话：群里是群 id，私聊是 bot id。
-    let session = current_group();
-    let session = if session.is_empty() { item.bot_id.clone() } else { session };
+    let session = current_session_key();
     bridge::push(bridge::UiDelta::speaker(
         &session,
         &item.bot_id,
@@ -973,6 +1046,58 @@ pub async fn approve_and_resume(id: String) -> Result<(), String> {
         0,
     ));
 
+    let rx = inner().emitter.subscribe();
+    let sid = session.clone();
+    inner().runtime.handle().spawn(async move {
+        bridge::spawn_pump(rx, sid);
+    });
+
+    let result = harness
+        .prompt_text(&prompt, Vec::new())
+        .await
+        .map_err(|e| format!("续跑失败：{e}"));
+    bridge::ensure_turn_done(&session);
+    result.map(|_| ())
+}
+
+/// 「本轮允许」：批准这条并把同一工具类型加入白名单，然后让 Bot 接着跑。
+/// 逻辑和 `approve_and_resume` 完全一样，只是审批入口不同。
+pub async fn approve_round_and_resume(id: String) -> Result<(), String> {
+    let item = approval::approve_round(&id)?;
+
+    if let Some(cp) = take_checkpoint() {
+        if cp.group_id == current_group() {
+            let rx = inner().emitter.subscribe();
+            let sid = session_key(&cp.group_id);
+            inner().runtime.handle().spawn(async move {
+                bridge::spawn_pump(rx, sid);
+            });
+            return resume_group_round(cp, &item.reason, &item.detail).await;
+        }
+        save_checkpoint(cp);
+    }
+
+    let harness = harness_for_bot(&item.bot_id)?;
+    let original = recall_prompt(&session_key(&item.bot_id)).unwrap_or_default();
+    let resume = format!(
+        "用户已经允许这一轮同类操作（{}）：\n\n{}\n\n\
+         现在直接重新调用同一个工具执行它，不要再说「在等确认」。\n\
+         执行完把结果告诉用户。",
+        item.reason, item.detail
+    );
+    let prompt = if original.is_empty() {
+        resume
+    } else {
+        format!("（你原本在做：{original}）\n\n{resume}")
+    };
+
+    let session = current_session_key();
+    bridge::push(bridge::UiDelta::speaker(
+        &session,
+        &item.bot_id,
+        &item.bot_name,
+        0,
+    ));
     let rx = inner().emitter.subscribe();
     let sid = session.clone();
     inner().runtime.handle().spawn(async move {
@@ -1018,14 +1143,14 @@ pub async fn a2ui_action(session_id: String, action_json: String) -> Result<Stri
         .ok_or_else(|| format!("生成这个界面的 Bot（{}）已经不存在", meta.bot_id))?;
     let harness = harness_for_bot(&bot.id)?;
 
-    // 事件挂回界面所在的会话：群里是群 id，私聊是 bot id。
+    // 事件挂回界面所在的会话（界面登记时用的就是 `<项目>/<群或 Bot>`）。
     let session = if meta.session_id.is_empty() {
-        bot.id.clone()
+        session_key(&bot.id)
     } else {
         meta.session_id.clone()
     };
     let prompt = format!("用户操作了界面上的组件，下面是一条 A2UI action 消息：\n{action_json}");
-    remember_prompt(&bot.id, &prompt);
+    remember_prompt(&session_key(&bot.id), &prompt);
 
     bridge::push(bridge::UiDelta::speaker(
         &session,

@@ -15,7 +15,10 @@ export type GlyphName =
   | "file"
   | "send"
   | "plus"
-  | "arrow-down";
+  | "arrow-down"
+  | "folder"
+  | "users"
+  | "search";
 
 type Draw = (cx: CanvasRenderingContext2D) => void;
 
@@ -112,6 +115,19 @@ const glyphs: Record<GlyphName, Draw> = {
   "arrow-down": (c) => {
     line(c, [10, 4, 10, 16]);
     line(c, [5, 11, 10, 16, 15, 11]);
+  },
+  folder: (c) => {
+    line(c, [3, 5.5, 8, 5.5, 9.6, 7.2, 17, 7.2, 17, 15.5, 3, 15.5, 3, 5.5]);
+  },
+  users: (c) => {
+    arc(c, 7.5, 7.2, 2.7);
+    line(c, [2.5, 16, 2.5, 14.8, 3.4, 13.2, 5, 12.6, 10, 12.6, 11.6, 13.2, 12.5, 14.8, 12.5, 16]);
+    arc(c, 14.6, 7.8, 2.1);
+    line(c, [15, 12.6, 16.4, 13.1, 17.5, 14.6, 17.5, 16]);
+  },
+  search: (c) => {
+    arc(c, 9, 9, 5.5);
+    line(c, [13.2, 13.2, 17, 17]);
   },
 };
 

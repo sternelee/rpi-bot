@@ -1132,7 +1132,8 @@ TSX 点发送 → Bridge.send → Rust harness → faux provider
 
 - **模型**：系统提示词里的 `a2ui::PROMPT_GUIDE` 讲清了消息、组件、绑定、动作，并带一个能直接通过的例子。
   需要用户填写 / 选择 / 确认，或内容适合用卡片 / 表单呈现时，模型会调用 `a2ui`；纯问答仍然用文字。
-- **程序**：`A2ui.emit(sessionId, messagesJson)` 不经过模型直接发一批消息，返回处理报告（测试和程序化界面都走这里）。
+- **程序**：`A2ui.emit(sessionKey, messagesJson)` 不经过模型直接发一批消息，返回处理报告（测试和程序化界面都走这里）。
+  `sessionKey` 是会话键 `<项目 id>/<Bot 或群 id>`（`Bridge.sessionKey()`），界面按它把事件挂到正确的对话上。
 - **能力声明**：`A2ui.capabilities()` 返回协议里的 `a2uiRendererCapabilities`（协议版本、目录、组件、函数）。
 
 ### 14.5 验证
@@ -1172,6 +1173,199 @@ PATH=~/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH CARGO_TARGET_DIR
 - 每个请求的系统提示词多了一段 A2UI 的说明（消息、组件、绑定、动作，加一个例子）。
 - `regex` 校验按目录的限制执行：超过 256 个字符、含反向引用 / 后行断言 / 命名分组 / `\p{…}`，或带嵌套量词
   （如 `(a+)+`、`(\w+\s?)*`）的模式一律判无效、不执行。嵌套量词是保守的启发式，个别安全的写法也会被拒。
+
+## 15. Projects：选一个目录干活
+
+> 落地日期：2026-12-12
+
+之前工作目录是写死的（`RPI_BOT_WORKSPACE` 或 `~/rpi-bot-workspace`）。现在可以管一组项目：
+**项目 = 一个目录**，选中哪个，Bot 就在哪个目录里读写文件、跑命令。和 rpi 的项目模式一样，
+区别是这边把「项目」和「Bot」两个维度分开：Bot 还是那几个角色，项目决定它们在哪个仓库里干活。
+
+### 15.1 模型
+
+- 清单在 `~/.rpi-bot/projects.json`：`{ current, projects: [{ id, name, path, last_opened_ms }] }`。
+- 首次使用时把原来的工作目录建成「默认项目」，升级后行为不变，旧会话还在原处。
+- 项目路径添加时规范化（必须存在、必须是目录），同一个目录不会重复加。
+- 当前项目和最后一个项目不能移除。
+
+### 15.2 切换项目时什么跟着变
+
+| 东西 | 行为 |
+| --- | --- |
+| 工作目录 | `runtime::workspace_root()` 返回当前项目，read / write / edit / bash 都在它下面 |
+| 沙箱 | 可写根就是当前项目（`env.rs` 用同一个 workspace） |
+| 审批围栏 | 写 workspace 之外的路径才拦，判断基准是当前项目 |
+| 会话 | 存到 `<临时目录>/rpi-bot-sessions/<项目 id>/<Bot id>`；harness 缓存的键是 `<项目>/<Bot>`，同一次运行内切回来接着聊（重启后会话本来就不保留） |
+| 事件与会话键 | 统一成 `<项目 id>/<Bot 或群 id>`（Rust `runtime::session_key`，界面 `sessionKey()`），任务、文件改动、A2UI 界面都挂在这个键上，切项目天然隔离 |
+| 待审批 / 群聊断点 | 切项目时清掉（属于旧项目） |
+| 记忆 | 不变：user 层跨项目共享，bot / project 层仍按 Bot 与群记（键不带项目，旧记忆不失效） |
+
+### 15.3 界面
+
+侧边栏按「谁可以聊」和「在哪干活」分成两个版块（`App.tsx` 的 `sidebar()`，部件在 `src/chat/sidebar.tsx`）：
+
+- **顶部导航**：新对话、新建群、管理项目三行（图标 + 文字）。
+- **Bots**：群在前、Bot 在后，每行是头像 + 名字 + 副标题，右侧是这个会话上次聊天的时间或待审批数；
+  群用两个成员的头像叠在一起。超过 5 行折叠成「显示全部 N」。搜索和「待办 / 聊过 / 全部」筛选都作用在这一列。
+- **项目**：每个项目一行（文件夹图标 + 名字 + 会话数）。当前项目展开，下面挂这个项目里聊过的会话卡片
+  （标题 + 时间 + 最后一句话，当前会话有底色）；别的项目点一下就切过去，切不过去（目录没了）在版块里显示原因。
+- **管理项目面板**：列出全部项目（带路径、当前标记）、非当前项目可移除；底部填名字与目录「添加并切换」。
+  nsh 没有目录选择器（`Picker` 只有文件和图片），所以目录用路径输入，支持 `~/…`。
+
+会话卡片的数据来自界面里的 `histories`（键是 `<项目 id>/<Bot 或群 id>`），所以只列这次运行里聊过的会话；
+每条消息带 `at` 时间戳，卡片上的「多久之前」由它算。
+
+### 15.4 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| `nsh check` | 通过 |
+| `cargo test` | 33 个全过，其中 `projects` 5 个（slug、`~` 展开、目录校验、清单往返、种子项目） |
+| TSX 用例 | 项目：添加/切换（路径、会话键、移除规则）；界面里添加并切换；侧边栏里点项目名切过去 |
+| 全量 `nsh test` | 73 项里 65 通过；8 个失败都是改动前就有的（1 个沙箱在本会话环境不可用，6 个真实模型几百毫秒返回且没调工具，1 个模型这轮自己决定不调工具） |
+
+**没做**：项目级 `AGENTS.md` / 信任标记、项目内单独的工作区配置、从项目面板创建目录（要建目录得先用系统工具建好）。
+
+## 16. 参考 PiBot 的新增功能
+
+> 落地日期：2026-12-13。参考了 [PiBot-main](file:///Users/sternelee/Downloads/PiBot-main) 的功能设计与
+> [rpi-extension](file:///Users/sternelee/www/github/rpi-extension) 的官方扩展实现。
+
+### 16.1 执行回执（Receipt）
+
+每轮对话结束后，最后一条助手消息下方出现一行折叠的执行回执：`N 个工具 · N 次审批 · 耗时`。
+点「详情」展开模型请求数、输入/输出 token。数据来源：
+
+- `usage` 事件（bridge 里已有的）提供请求数、token；
+- `approval` 事件的推送次数（UI 侧的 `approvalCount` 变量）；
+- `runStartedAt` 到 `freeze()` 的耗时。
+
+回执随消息冻结挂到 `Message.receipt`，只有 `status === "done"` 才显示。错误/停止的轮次不显示。
+
+### 16.2 后台命令（Background）
+
+参考 `rpi-background-tasks`：模型通过 `background` 工具把长跑命令放进后台，立刻拿到 job id，
+用户在聊天里看到进度并可以停止。实现在 `ext/rpi-bot-native/src/background.rs`：
+
+- `spawn_job()` 用 `tokio::task::spawn_blocking` 起一个 `/bin/bash -c <command>` 子进程，
+  `stdout` 和 `stderr` 都收进一个 `Vec<String>`（上限 200 行 / 64KB，超出丢最老的）。
+- 输出每积累 20 行推一次 `background` 事件给 UI（整张列表，`detail` 是 JSON 数组）。
+- `BackgroundJob` 带 `abort: CancellationToken`；`stop()` 把它 cancel 掉，进程被 kill，
+  状态变成 `stopped`。
+- 按 `session_id` 隔离：跨会话的 job 互相看不见、停不了。
+
+UI 侧 `src/chat/background-panel.tsx` 显示每个 job 的状态灯（running 绿点）、label、命令和尾部输出，
+running 的行有「停止」按钮。事件挂在当前会话键上，切项目/切 Bot 自动隔离。
+
+### 16.3 Plan 模式硬拦截
+
+之前 Plan 模式只改系统提示词，模型可能不听话仍然调 `bash`。现在在 `make_guard()` 里代码层面拦截：
+
+```rust
+if current_mode() == "plan" && matches!(tool.as_str(), "write" | "edit" | "bash") {
+    return Some(BeforeToolCallResult { block: true, reason: Some("当前是「只规划」模式…".into()), .. });
+}
+```
+
+`read` / `task` / `memory` / `a2ui` 不受影响，Plan 模式下模型还能看文件、登记任务、生成界面。
+
+### 16.4 权限规则（Permissions）
+
+参考 `rpi-permissions` 的 allow / deny 规则 + glob 匹配。实现在 `ext/rpi-bot-native/src/permissions.rs`：
+
+- 规则形如 `bash(echo *)`、`write(*.md)`；没有括号的整条都是通配符。
+- `glob_matches()` 是一个手写的 glob 实现（`*` 匹配任意字符串，无 `?` / 字符类）。
+- 判定顺序：deny 命中 → 直接拒绝（模型收到错误，不弹审批卡）；allow 命中 → 放行；
+  有 allow 但没命中 → 拦下问用户；没有 allow 规则 → 走原有的危险级别判定。
+- 规则存 `~/.rpi-bot/permissions.json`，设置页的「权限」标签里可以加/删。
+
+接入点在 `make_guard()`：权限判定在 Plan 拦截之后、危险级别判定之前，优先级最高（deny > allow > 危险级别）。
+
+### 16.5 「本轮允许」审批按钮
+
+审批卡多了一个「本轮允许」按钮：批准这条的同时把它的**工具名**（如 `bash`）记入白名单，
+本轮内同类型调用不再逐条询问。与「允许」（一次批准，指纹精确匹配）的区别：
+
+| 按钮 | 白名单记录 | 生效范围 |
+| --- | --- | --- |
+| 允许 | 完整指纹（工具名 + 规范化参数） | 这一次具体调用 |
+| 本轮允许 | 工具名 | 本轮内同类型的所有调用 |
+
+白名单在 `approval::reset_approved()` 时清空（换 Bot / 开新对话），所以「本轮」的边界就是会话边界。
+高危操作（`rm -rf`、`sudo` 等）不推荐用「本轮允许」——它等于说这轮内所有 bash 都放行。
+
+### 16.6 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test` | 37 个全过（新增 `permissions` 2 个 + `approval` round 2 个） |
+| `npx tsc --noEmit` | 通过 |
+| 后台命令 / 权限规则的 TSX 用例 | 已写入 `App.test.tsx`（未跑全量 nsh test，见 15.4 的已知环境问题） |
+
+## 17. 会话持久化（SQLite）
+
+> 落地日期：2026-12-13。用 nshm 内直接依赖 `rusqlite`（bundled），不是独立 extension。
+
+### 17.1 两层分工
+
+模型上下文和 UI 消息是两层，各管各的：
+
+| 层 | 存储 | 归属 | 生命周期 |
+| --- | --- | --- | --- |
+| 模型上下文 | `JsonlSessionRepo` 的 JSONL | harness（`ext/rpi-bot-native/src/runtime.rs:494`） | 重启后不保留（harness 缓存在内存里） |
+| UI 消息 | `rusqlite`（bundled）SQLite | `Sessions` 模块（`ext/rpi-bot-native/src/sessions.rs`） | 重启后还在，侧边栏能翻旧对话 |
+
+JSONL 决定模型记得什么；SQLite 决定用户看到什么。两者 owner 都是 `<项目 id>/<Bot 或群 id>`，
+但物理位置不同（JSONL 在临时目录，SQLite 在 `~/.rpi-bot/sessions.db`）。
+
+### 17.2 表结构与 API
+
+一张 `messages` 表，`(owner, seq)` 是主键：
+
+```sql
+CREATE TABLE messages (
+    owner TEXT NOT NULL, seq INTEGER NOT NULL,
+    id TEXT, at INTEGER, role TEXT, speaker TEXT,
+    text TEXT, thinking TEXT, tools TEXT,
+    status TEXT, error TEXT,
+    PRIMARY KEY (owner, seq)
+);
+```
+
+`Sessions` 模块（nshm）暴露四个方法：
+
+```ts
+Sessions.messages(owner: string): StoredMessage[]   // 按时间读
+Sessions.save(owner: string, messages: StoredMessage[]): void  // 整条覆盖写（事务）
+Sessions.list(): SessionSummary[]                   // 全部 owner 的概要，按最近更新排
+Sessions.clear(owner: string): void                 // 开新对话时清库
+```
+
+覆盖写用 `unchecked_transaction` 包 `DELETE + 批量 INSERT`，不会部分写坏；数据库开 WAL 提高并发读。
+
+### 17.3 UI 接入点
+
+| 时机 | 动作 |
+| --- | --- |
+| `setMessages()`（`App.tsx:292`） | 每次消息列表变化同步落库（streaming 中间态会被 `persistMessages` 归一成 `done`） |
+| 切 Bot / 切群 / 切项目 / 加项目 | `restoreMessages()` 从 SQLite 读回该 owner 的消息，替换内存 signal |
+| 「新对话」（`App.tsx:765`） | `Sessions.clear()` 清掉该 owner 的旧记录，再清内存 |
+
+落库失败只打日志，不打断对话——持久化是尽力而为，不是关键路径。
+
+### 17.4 为什么不用独立 extension
+
+`rpi-extension` 是给 rpi CLI 宿主加载的 cdylib（`rpi-plugin-sdk` ABI），当前 app 的 UI 边界是 nshm。
+直接依赖 `rusqlite` 写在 `ext/rpi-bot-native` 里最短路径；以后如果 rpi CLI 也要这能力，
+再把核心读写抽成独立 crate，包两层皮（nshm + extension），不重复造轮子。
+
+### 17.5 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| `cargo test` | 38 个全过（新增 `sessions::tests::round_trip_and_clear`，用临时 HOME 隔离测试库） |
+| `npx tsc --noEmit` | 通过 |
 
 ## 附录 A：Agent chat UI 与 DeepSeek 接入（实测）
 

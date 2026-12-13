@@ -1,6 +1,6 @@
 // 设置页：全页布局 + 分段标签 + 卡片网格，对齐 pibot.space 的「连接」页。
 //
-// 四段：Bot / 模型 / MCP / 记忆。
+// 五段：Bot / 模型 / MCP / 记忆 / 权限。
 // 每段是一组卡片，不是滚动列表——宽屏时两列，窄屏一列。
 import { Scroll, signal, Text, token, View } from "nsh";
 import { Combobox, Input, type SelectItem } from "nsh/base";
@@ -10,7 +10,9 @@ import {
   Mcp,
   Memories,
   Models,
+  Permissions,
   type BotProfile,
+  type Rules,
   type McpServerInfo,
   type MemoryItem,
   type ModelOption,
@@ -18,13 +20,14 @@ import {
 import { botColor, BotAvatar } from "./avatar";
 import { Glyph } from "./glyphs";
 
-type Tab = "bots" | "models" | "mcp" | "memory";
+type Tab = "bots" | "models" | "mcp" | "memory" | "permissions";
 
 const tabs: { id: Tab; label: string }[] = [
   { id: "bots", label: "Bot" },
   { id: "models", label: "模型" },
   { id: "mcp", label: "MCP" },
   { id: "memory", label: "记忆" },
+  { id: "permissions", label: "权限" },
 ];
 
 /** 分段控件：一个胶囊，选中项白底。 */
@@ -265,6 +268,9 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
   const allModels = signal<ModelOption[]>(Models.list());
   const mcpServers = signal<McpServerInfo[]>([]);
   const memories = signal<MemoryItem[]>(Memories.list());
+  const rules = signal<Rules>(Permissions.list());
+  const draftRule = signal("");
+  const draftEffect = signal<"allow" | "deny">("allow");
 
   // Bot 编辑
   const editing = signal<BotProfile | null>(null);
@@ -901,6 +907,204 @@ export function SettingsScreen(props: { onClose: () => void; wide: boolean }) {
                 </Each>
               </Grid>
             </If>
+          </View>
+        </If>
+
+        <If when={tab() === "permissions"}>
+          <View style={{ gap: 10 }}>
+            <Text style={{ fontSize: 12.5, color: token("muted-foreground") }}>
+              规则形如 bash(echo *)、write(*.md)。deny 命中直接拒，allow 命中放行，
+              都没命中才拦下问用户。没有 allow 规则时走默认的危险级别判定。
+            </Text>
+
+            <Card
+              color={token("primary")}
+              glyph="check"
+              title="添加规则"
+              note="工具名(通配符)，如 bash(echo *)"
+            >
+              <View style={{ gap: 8 }}>
+                <Input
+                  value={draftRule()}
+                  onChange={({ value }) => draftRule.set(value)}
+                  placeholder="bash(echo *)"
+                  style={{
+                    height: 36,
+                    fontSize: 13.5,
+                    color: token("foreground"),
+                    paddingHorizontal: 10,
+                    borderRadius: 9,
+                    backgroundColor: token("muted"),
+                  }}
+                />
+                <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
+                  <View
+                    onPress={() => draftEffect.set("allow")}
+                    role="button"
+                    accessibilityLabel="效果 允许"
+                    style={{
+                      flex: 1,
+                      height: 34,
+                      borderRadius: 10,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: draftEffect() === "allow" ? token("primary") : token("muted"),
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: "600",
+                        color: draftEffect() === "allow" ? token("primary-foreground") : token("muted-foreground"),
+                      }}
+                    >
+                      允许
+                    </Text>
+                  </View>
+                  <View
+                    onPress={() => draftEffect.set("deny")}
+                    role="button"
+                    accessibilityLabel="效果 拒绝"
+                    style={{
+                      flex: 1,
+                      height: 34,
+                      borderRadius: 10,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: draftEffect() === "deny" ? token("destructive") : token("muted"),
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 13,
+                        fontWeight: "600",
+                        color: draftEffect() === "deny" ? token("primary-foreground") : token("muted-foreground"),
+                      }}
+                    >
+                      拒绝
+                    </Text>
+                  </View>
+                  <View
+                    onPress={() => {
+                      try {
+                        Permissions.grant(draftRule(), draftEffect());
+                        rules.set(Permissions.list());
+                        draftRule.set("");
+                        error.set("");
+                      } catch (e) {
+                        error.set(String(e));
+                      }
+                    }}
+                    role="button"
+                    accessibilityLabel="添加规则"
+                    style={{
+                      height: 34,
+                      paddingHorizontal: 16,
+                      borderRadius: 17,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: token("primary"),
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: "600", color: token("primary-foreground") }}>
+                      添加
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            </Card>
+
+            {rules().allow.length === 0 && rules().deny.length === 0 ? (
+              <Grid>
+                <Card color={token("muted-foreground")} glyph="file" title="还没有规则" note="加一条试试" />
+              </Grid>
+            ) : null}
+
+            {rules().allow.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 12, fontWeight: "500", color: token("muted-foreground") }}>
+                  允许（{rules().allow.length}）
+                </Text>
+                <Each of={rules().allow} key="index">
+                  {(item) => {
+                    const rule = item();
+                    return (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          borderRadius: 10,
+                          backgroundColor: token("card"),
+                          borderWidth: 1,
+                          borderColor: token("border"),
+                        }}
+                      >
+                        <Text style={{ flex: 1, fontFamily: "monospace", fontSize: 12.5, color: token("foreground") }}>
+                          {rule}
+                        </Text>
+                        <View
+                          onPress={() => {
+                            Permissions.revoke(rule);
+                            rules.set(Permissions.list());
+                          }}
+                          role="button"
+                          accessibilityLabel="删除规则"
+                          style={{ height: 26, paddingHorizontal: 10, borderRadius: 13, alignItems: "center", justifyContent: "center", backgroundColor: token("muted") }}
+                        >
+                          <Text style={{ fontSize: 11.5, color: token("destructive") }}>删除</Text>
+                        </View>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            ) : null}
+
+            {rules().deny.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                <Text style={{ fontSize: 12, fontWeight: "500", color: token("muted-foreground") }}>
+                  拒绝（{rules().deny.length}）
+                </Text>
+                <Each of={rules().deny} key="index">
+                  {(item) => {
+                    const rule = item();
+                    return (
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 8,
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          borderRadius: 10,
+                          backgroundColor: token("card"),
+                          borderWidth: 1,
+                          borderColor: token("destructive"),
+                        }}
+                      >
+                        <Text style={{ flex: 1, fontFamily: "monospace", fontSize: 12.5, color: token("foreground") }}>
+                          {rule}
+                        </Text>
+                        <View
+                          onPress={() => {
+                            Permissions.revoke(rule);
+                            rules.set(Permissions.list());
+                          }}
+                          role="button"
+                          accessibilityLabel="删除规则"
+                          style={{ height: 26, paddingHorizontal: 10, borderRadius: 13, alignItems: "center", justifyContent: "center", backgroundColor: token("muted") }}
+                        >
+                          <Text style={{ fontSize: 11.5, color: token("destructive") }}>删除</Text>
+                        </View>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
+            ) : null}
           </View>
         </If>
 

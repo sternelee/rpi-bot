@@ -146,7 +146,9 @@ fn classify_write(path: &str) -> Option<(&'static str, &'static str)> {
 /// 判定一次调用是否需要审批。返回 `None` 表示直接放行。
 pub fn classify(tool: &str, args: &serde_json::Value) -> Option<(&'static str, &'static str)> {
     match tool {
-        "bash" => classify_bash(args.get("command").and_then(|v| v.as_str()).unwrap_or("")),
+        "bash" | "background" => {
+            classify_bash(args.get("command").and_then(|v| v.as_str()).unwrap_or(""))
+        }
         "write" | "edit" => classify_write(args.get("path").and_then(|v| v.as_str()).unwrap_or("")),
         // read 只读，不拦。
         _ => None,
@@ -155,7 +157,8 @@ pub fn classify(tool: &str, args: &serde_json::Value) -> Option<(&'static str, &
 
 /// 这个调用是否已经被批准过。
 pub fn is_approved(tool: &str, args: &serde_json::Value) -> bool {
-    approved().lock().unwrap().contains(&fingerprint(tool, args))
+    let set = approved().lock().unwrap();
+    set.contains(&fingerprint(tool, args)) || set.contains(tool)
 }
 
 /// 记一条待审批，返回给 UI 的记录。
@@ -228,6 +231,21 @@ pub fn approve(id: &str) -> Result<PendingApproval, String> {
     Ok(item)
 }
 
+/// 「本轮允许」：把这条的工具名记入白名单，本轮内同类型不再逐条问。
+/// 白名单匹配时先查完整指纹（一次批准），再查工具名（本轮批准）。
+pub fn approve_round(id: &str) -> Result<PendingApproval, String> {
+    let item = {
+        let mut q = pending().lock().unwrap();
+        let pos = q
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| format!("没有这条待审批：{id}"))?;
+        q.remove(pos)
+    };
+    approved().lock().unwrap().insert(item.tool.clone());
+    Ok(item)
+}
+
 /// 拒绝一条：只从队列移除，不记白名单。返回被拒绝的那条。
 pub fn deny(id: &str) -> Result<PendingApproval, String> {
     let mut q = pending().lock().unwrap();
@@ -242,4 +260,42 @@ pub fn deny(id: &str) -> Result<PendingApproval, String> {
 pub fn reset_approved() {
     approved().lock().unwrap().clear();
     pending().lock().unwrap().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 两个测试都碰同一个全局白名单，cargo 并行跑时会互相踩。
+    /// 锁住一把测试专用互斥量，让它们串行。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn approve_round_allows_same_tool_without_fingerprint() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_approved();
+        let args = serde_json::json!({ "command": "echo hello" });
+        let item = enqueue("bot", "Bot", "bash", &args, "medium", "测试原因");
+        approve_round(&item.id).expect("round approve");
+        // 另一条不同的 bash 命令也放行（同类型），write 不放行。
+        let other = serde_json::json!({ "command": "ls" });
+        assert!(is_approved("bash", &other));
+        let write_args = serde_json::json!({ "path": "a.txt" });
+        assert!(!is_approved("write", &write_args));
+        reset_approved();
+    }
+
+    #[test]
+    fn fingerprint_approval_still_scoped_to_one_call() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset_approved();
+        let args = serde_json::json!({ "command": "echo exact" });
+        let item = enqueue("bot", "Bot", "bash", &args, "medium", "测试原因");
+        approve(&item.id).expect("approve");
+        assert!(is_approved("bash", &args));
+        // 不同命令不共享一次性批准。
+        let other = serde_json::json!({ "command": "ls" });
+        assert!(!is_approved("bash", &other));
+        reset_approved();
+    }
 }
